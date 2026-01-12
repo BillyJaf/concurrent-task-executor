@@ -1,4 +1,4 @@
-use std::{sync::{Arc, Condvar, Mutex}, thread};
+use std::{sync::{Arc, Condvar, Mutex, atomic::{AtomicBool, Ordering}}, thread::{self, JoinHandle}};
 
 use crate::{queue::{Queue, QueueError}, task::Task};
 
@@ -12,29 +12,33 @@ impl Executor {
         let queue = Queue::new(max_queue_size);
         let guarded_queue = Arc::new((Mutex::new(queue), Condvar::new()));
 
-        for worker in 0..num_workers {
-            let guarded_queue_clone = guarded_queue.clone();
-            thread::spawn(move || loop {
-                let task = {
-                    let (lock, cond) = &*guarded_queue_clone;
-                    let mut queue = lock.lock().unwrap();
-                    while queue.curr_queue_size() == 0 {
-                        queue = cond.wait(queue).unwrap();
-                    }
-                    queue.try_retrieve().unwrap()
-                };
+        for worker in 1..num_workers+1 {
 
-                let worker_number = worker + 1;
-                let id = task.id();
-                println!("[INFO] Worker {} beginning task {}", worker_number, id);
-                task.run();
-                println!("[INFO] Worker {} finished task {}", worker_number, id);
-            });
+            println!("[BOOT] Created worker {}", worker);
+            let guarded_queue_clone = guarded_queue.clone();
+            let handle = thread::spawn(move || {
+                    loop {
+                        let task = {
+                            let (lock, cond) = &*guarded_queue_clone;
+                            let mut queue = lock.lock().unwrap();
+                            while queue.curr_queue_size() == 0 {
+                                queue = cond.wait(queue).unwrap();
+                            }
+                            queue.try_retrieve().unwrap()
+                        };
+
+                        let id = task.id();
+                        println!("[INFO] Worker {} beginning task {}", worker, id);
+                        task.run();
+                        println!("[INFO] Worker {} finished task {}", worker, id);
+                    };
+                }
+            );
         }
 
         Executor { 
             tasks_submitted: 0,
-            guarded_queue
+            guarded_queue,
         }
     }
 
@@ -59,6 +63,14 @@ impl Executor {
 
         submission_status
     }
+
+    // pub fn shutdown(&self) -> usize {
+    //     self.active.store(false, Ordering::Release);
+
+    //     let (lock, cond) = &*self.guarded_queue;
+    //     let queue = lock.lock().unwrap();
+    //     queue.curr_queue_size()
+    // }
 
     pub fn curr_queue_size(&self) -> usize {
         let (lock, _) = &*self.guarded_queue;
