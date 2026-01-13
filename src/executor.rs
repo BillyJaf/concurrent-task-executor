@@ -1,4 +1,4 @@
-use std::{sync::{Arc, Condvar, Mutex}, thread::{self, JoinHandle}};
+use std::{sync::{Arc, Condvar, Mutex, MutexGuard}, thread::{self, JoinHandle}};
 
 use crate::{queue::{Queue, QueueError}, task::Task};
 
@@ -10,19 +10,19 @@ pub struct Executor {
 
 impl Executor {
     pub fn new(num_workers: u8, max_queue_size: usize) -> Self {
-        let queue = Queue::new(max_queue_size);
-        let mut workers = Vec::with_capacity(max_queue_size);
-        let guarded_queue = Arc::new((Mutex::new(queue), Condvar::new()));
+        let queue: Queue = Queue::new(max_queue_size);
+        let mut workers: Vec<JoinHandle<()>> = Vec::with_capacity(max_queue_size);
+        let guarded_queue: Arc<(Mutex<Queue>, Condvar)> = Arc::new((Mutex::new(queue), Condvar::new()));
 
         for worker_id in 1..num_workers+1 {
 
             println!("[SYS] Created worker {}", worker_id);
-            let guarded_queue_clone = guarded_queue.clone();
-            let worker_handle = thread::spawn(move || {
+            let guarded_queue_clone: Arc<(Mutex<Queue>, Condvar)> = guarded_queue.clone();
+            let worker_handle: JoinHandle<()> = thread::spawn(move || {
                     'find_task: loop {
                         let task = {
-                            let (lock, cond) = &*guarded_queue_clone;
-                            let mut queue = lock.lock().unwrap();
+                            let (lock, cond): &(Mutex<Queue>, Condvar) = &*guarded_queue_clone;
+                            let mut queue: MutexGuard<'_, Queue> = lock.lock().unwrap();
 
                             if queue.shutdown() {
                                 break;
@@ -41,12 +41,12 @@ impl Executor {
                                 }
                             }
 
-                            let task = queue.try_retrieve().unwrap();
+                            let task: Task = queue.try_retrieve().unwrap();
                             println!("[SYS] Worker {} beginning task {}", worker_id, task.id());
                             task
                         };
 
-                        let task_id = task.id();
+                        let task_id: usize = task.id();
                         task.run();
                         println!("[SYS] Worker {} finished task {}", worker_id, task_id);
                     };
