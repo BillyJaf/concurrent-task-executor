@@ -4,6 +4,8 @@ use crate::task::Task;
 
 pub struct Queue {
     max_queue_size: usize,
+    shutdown: bool,
+    empty_then_shutdown: bool,
     queue: VecDeque<Task>,
 }
 
@@ -17,12 +19,30 @@ impl Queue {
     pub fn new(max_queue_size: usize) -> Self {
         Queue { 
             max_queue_size, 
+            shutdown: false,
+            empty_then_shutdown: false,
             queue: VecDeque::with_capacity(max_queue_size) 
         }
     }
 
+    pub fn shutdown(&self) -> bool {
+        self.shutdown
+    }
+
+    pub fn empty_then_shutdown(&self) -> bool {
+        self.empty_then_shutdown
+    }
+
     pub fn curr_queue_size(&self) -> usize {
         self.queue.len()
+    }
+
+    pub fn set_shutdown(&mut self) {
+        self.shutdown = true;
+    }
+
+    pub fn set_empty_then_shutdown(&mut self) {
+        self.empty_then_shutdown = true;
     }
 
     pub fn try_submit(&mut self, task: Task) -> Result<(), QueueError> {

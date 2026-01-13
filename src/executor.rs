@@ -1,43 +1,64 @@
-use std::{sync::{Arc, Condvar, Mutex, atomic::{AtomicBool, Ordering}}, thread::{self, JoinHandle}};
+use std::{sync::{Arc, Condvar, Mutex}, thread::{self, JoinHandle}};
 
 use crate::{queue::{Queue, QueueError}, task::Task};
 
 pub struct Executor {
     tasks_submitted: usize,
+    workers: Vec<JoinHandle<()>>,
     guarded_queue: Arc<(Mutex<Queue>, Condvar)>,
 }
 
 impl Executor {
     pub fn new(num_workers: u8, max_queue_size: usize) -> Self {
         let queue = Queue::new(max_queue_size);
+        let mut workers = Vec::with_capacity(max_queue_size);
         let guarded_queue = Arc::new((Mutex::new(queue), Condvar::new()));
 
         for worker in 1..num_workers+1 {
 
-            println!("[BOOT] Created worker {}", worker);
+            println!("[SYS] Created worker {}", worker);
             let guarded_queue_clone = guarded_queue.clone();
-            let handle = thread::spawn(move || {
-                    loop {
+            let worker_handle = thread::spawn(move || {
+                    'find_task: loop {
                         let task = {
                             let (lock, cond) = &*guarded_queue_clone;
                             let mut queue = lock.lock().unwrap();
-                            while queue.curr_queue_size() == 0 {
-                                queue = cond.wait(queue).unwrap();
+
+                            if queue.shutdown() {
+                                break;
                             }
-                            queue.try_retrieve().unwrap()
+
+                            while queue.curr_queue_size() == 0 {
+
+                                if queue.empty_then_shutdown() {
+                                    break 'find_task;
+                                }
+
+                                queue = cond.wait(queue).unwrap();
+
+                                if queue.shutdown() {
+                                    break 'find_task;
+                                }
+                            }
+
+                            let task = queue.try_retrieve().unwrap();
+                            println!("[SYS] Worker {} beginning task {}", worker, task.id());
+                            task
                         };
 
                         let id = task.id();
-                        println!("[INFO] Worker {} beginning task {}", worker, id);
                         task.run();
-                        println!("[INFO] Worker {} finished task {}", worker, id);
+                        println!("[SYS] Worker {} finished task {}", worker, id);
                     };
+                    println!("[SYS] Worker {} has shutdown", worker);
                 }
             );
+            workers.push(worker_handle);
         }
 
         Executor { 
             tasks_submitted: 0,
+            workers,
             guarded_queue,
         }
     }
@@ -64,13 +85,41 @@ impl Executor {
         submission_status
     }
 
-    // pub fn shutdown(&self) -> usize {
-    //     self.active.store(false, Ordering::Release);
+    pub fn complete_started_tasks_and_shutdown(self) {
 
-    //     let (lock, cond) = &*self.guarded_queue;
-    //     let queue = lock.lock().unwrap();
-    //     queue.curr_queue_size()
-    // }
+        println!("[USER] Shutdown requested, allowing assigned tasks to complete");
+
+        {
+            let (lock, cond) = &*self.guarded_queue;
+            let mut queue = lock.lock().unwrap();
+            queue.set_shutdown();
+            cond.notify_all();
+        }
+
+        for worker in self.workers {
+            worker.join().unwrap();
+        }
+
+        println!("[SYS] Shutdown complete");
+    }
+
+    pub fn complete_all_tasks_and_shutdown(self) {
+
+        println!("[USER] Shutdown requested, allowing all queued tasks to complete");
+
+        {
+            let (lock, cond) = &*self.guarded_queue;
+            let mut queue = lock.lock().unwrap();
+            queue.set_empty_then_shutdown();
+            cond.notify_all();
+        }
+
+        for worker in self.workers {
+            worker.join().unwrap();
+        }
+
+        println!("[SYS] Shutdown complete");
+    }
 
     pub fn curr_queue_size(&self) -> usize {
         let (lock, _) = &*self.guarded_queue;

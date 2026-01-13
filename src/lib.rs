@@ -21,6 +21,8 @@ mod test {
         assert_eq!(Ok(()), result);
 
         assert_eq!(1, executor.curr_queue_size());
+
+        executor.complete_started_tasks_and_shutdown();
     }
 
     #[test]
@@ -51,6 +53,8 @@ mod test {
         assert_eq!(Ok(()), result);
 
         assert_eq!(3, executor.curr_queue_size());
+
+        executor.complete_started_tasks_and_shutdown();
     }
 
     #[test]
@@ -67,6 +71,8 @@ mod test {
         assert_eq!(Ok(()), result);
 
         assert_eq!(1, executor.curr_queue_size());
+
+        executor.complete_started_tasks_and_shutdown();
     }
 
     #[test]
@@ -87,6 +93,8 @@ mod test {
 
         let result = executor.submit_task(task.clone());
         assert_eq!(Ok(()), result);
+
+        executor.complete_started_tasks_and_shutdown();
     }
 
     #[test]
@@ -113,6 +121,8 @@ mod test {
 
         let result = executor.submit_task(task.clone());
         assert_eq!(Ok(()), result);
+
+        executor.complete_started_tasks_and_shutdown();
     }
 
     #[test]
@@ -125,20 +135,12 @@ mod test {
             println!("Hello, World!")
         };
 
-        let result = executor.submit_task(task.clone());
-        assert_eq!(Ok(()), result);
+        for _ in 0..5 {
+            let result = executor.submit_task(task.clone());
+            assert_eq!(Ok(()), result);
+        }
 
-        let result = executor.submit_task(task.clone());
-        assert_eq!(Ok(()), result);
-
-        let result = executor.submit_task(task.clone());
-        assert_eq!(Ok(()), result);
-
-        let result = executor.submit_task(task.clone());
-        assert_eq!(Ok(()), result);
-        
-        let result = executor.submit_task(task.clone());
-        assert_eq!(Ok(()), result);
+        executor.complete_all_tasks_and_shutdown();
     }
 
     #[test]
@@ -156,6 +158,8 @@ mod test {
 
         let result = executor.submit_task(task.clone());
         assert_eq!(Err(QueueError::QueueFull), result);
+
+        executor.complete_started_tasks_and_shutdown();
     }
 
     #[test]
@@ -177,5 +181,7 @@ mod test {
 
         let result = executor.submit_task(task_two);
         assert_eq!(Ok(()), result);
+
+        executor.complete_started_tasks_and_shutdown();
     }
 }
