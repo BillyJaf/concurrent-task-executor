@@ -66,13 +66,13 @@ impl Executor {
     pub fn submit_task<F, R>(&mut self, task: F) -> Result<(), QueueError> 
         where F: FnOnce() -> R + Send + 'static
     {
-        let task_id = self.tasks_submitted + 1;
-        let task = Task::new(task_id, task);
+        let task_id: usize = self.tasks_submitted + 1;
+        let task: Task = Task::new(task_id, task);
 
-        let (lock, cond) = &*self.guarded_queue;
-        let mut queue = lock.lock().unwrap();
+        let (lock, cond): &(Mutex<Queue>, Condvar) = &*self.guarded_queue;
+        let mut queue: MutexGuard<'_, Queue> = lock.lock().unwrap();
 
-        let submission_status = queue.try_submit(task);
+        let submission_status: Result<(), QueueError> = queue.try_submit(task);
 
         match submission_status {
             Ok(()) => {

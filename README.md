@@ -69,7 +69,7 @@ The second and third invariants:
 
 Can be confirmed by first analysing all methods that the **owner thread** may run and ensure that they never wait for the condition variable - they only signal it. Secondly, we may analyse the **worker thread** routine (which is consitent across all workers) and ensure that they don't access any fields that are not atomically reference counted and also that they only ever wait on the condition variable, they do not signal it.
 
-To demonstrate these, we may first look at the portion of the `Executor::new` method that is run by the **owner thread**:
+Upon inspection, the first of these claims is indeed true - there is no instance in the code of the **owner thread** waiting for the a condition variable. Instead, the only instance of waiting is found within the closure passed to spawned **worker threads**. For the second of these invariants, we may first look at the portion of the `Executor::new` method that is run by the **owner thread**:
 
 ```rust 
 pub fn new(num_workers: u8, max_queue_size: usize) -> Self {
@@ -93,6 +93,44 @@ pub fn new(num_workers: u8, max_queue_size: usize) -> Self {
     }
 ```
 
-This code, run by the **owner thread** initialises all fields of the `Executor` struct and spawns the requested amount of **worker threads** which all run a routine that we will analyse later. Clearly, 
+What is moved into each **worker thread**'s closure (the removed snippet from above) is the following:
 
+```rust 
+'find_task: loop {
+    let task = {
+        let (lock, cond): &(Mutex<Queue>, Condvar) = &*guarded_queue_clone;
+        let mut queue: MutexGuard<'_, Queue> = lock.lock().unwrap();
+
+        if queue.shutdown() {
+            break;
+        }
+
+        while queue.curr_queue_size() == 0 {
+
+            if queue.empty_then_shutdown() {
+                break 'find_task;
+            }
+
+            queue = cond.wait(queue).unwrap();
+
+            if queue.shutdown() {
+                break 'find_task;
+            }
+        }
+
+        let task: Task = queue.try_retrieve().unwrap();
+        println!("[SYS] Worker {} beginning task {}", worker_id, task.id());
+        task
+    };
+
+    let task_id: usize = task.id();
+    task.run();
+    println!("[SYS] Worker {} finished task {}", worker_id, task_id);
+};
+println!("[SYS] Worker {} has shutdown", worker_id);
+```
+
+Clearly, this code does not read from or write to any data that is not atomically reference counted. Furthermore, it does wait on the condition variable where necessary, but it never signals it - as required.   
+
+Now that these invariants are satisfied (mostly by inspection) by the exposed methods, we may verify the correctness of the program.
 
