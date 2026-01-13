@@ -14,9 +14,9 @@ impl Executor {
         let mut workers = Vec::with_capacity(max_queue_size);
         let guarded_queue = Arc::new((Mutex::new(queue), Condvar::new()));
 
-        for worker in 1..num_workers+1 {
+        for worker_id in 1..num_workers+1 {
 
-            println!("[SYS] Created worker {}", worker);
+            println!("[SYS] Created worker {}", worker_id);
             let guarded_queue_clone = guarded_queue.clone();
             let worker_handle = thread::spawn(move || {
                     'find_task: loop {
@@ -42,15 +42,15 @@ impl Executor {
                             }
 
                             let task = queue.try_retrieve().unwrap();
-                            println!("[SYS] Worker {} beginning task {}", worker, task.id());
+                            println!("[SYS] Worker {} beginning task {}", worker_id, task.id());
                             task
                         };
 
-                        let id = task.id();
+                        let task_id = task.id();
                         task.run();
-                        println!("[SYS] Worker {} finished task {}", worker, id);
+                        println!("[SYS] Worker {} finished task {}", worker_id, task_id);
                     };
-                    println!("[SYS] Worker {} has shutdown", worker);
+                    println!("[SYS] Worker {} has shutdown", worker_id);
                 }
             );
             workers.push(worker_handle);
