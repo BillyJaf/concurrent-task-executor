@@ -148,6 +148,7 @@ The **worker thread** logic is as follows. It executes the following steps seque
 - Alert the console that this thread is executing a Task
 - Execute Task
 - Alert the console that this thread has finished execution
+- Drop the MutexGuard
 - Jump to `Startup`
 
 #### Empty Queue
