@@ -132,5 +132,35 @@ println!("[SYS] Worker {} has shutdown", worker_id);
 
 Clearly, this code does not read from or write to any data that is not atomically reference counted. Furthermore, it does wait on the condition variable where necessary, but it never signals it - as required.   
 
-Now that these invariants are satisfied (mostly by inspection) by the exposed methods, we may verify the correctness of the program.
+Now that these invariants are satisfied (mostly by inspection) by the exposed methods, we may verify the correctness of the program. It is useful to explain the loop of the **worker thread** routine.
+
+### Worker Thread
+
+The **worker thread** logic is as follows. It executes the following steps sequentially, jumping when necessary.
+
+#### Startup:
+- Obtains references to the Queue Mutex and Condvar
+- Attempts to gain exclusive access to the Queue, blocking until it obtains the MutexGuard (entering the critical region)
+- If the user has executed `Executor::complete_started_tasks_and_shutdown`, jump to `Shutdown`
+
+#### Tasks in the Queue:
+- Retrieve and remove the first Task from the Queue
+- Alert the console that this thread is executing a Task
+- Execute Task
+- Alert the console that this thread has finished execution
+- Jump to `Startup`
+
+#### Empty Queue
+- If the user has executed `Executor::complete_all_tasks_and_shutdown`, jump to `Shutdown`
+- Otherwise, wait on the condition variable (releasing the MutexGuard) and, upon signal, regain the Queue MutexGuard
+- If the user has executed `Executor::complete_started_tasks_and_shutdown`, jump to `Shutdown`
+- Else, if there are Tasks in the Queue, jump to `Tasks in the Queue`
+- Else, jump to `Empty Queue`
+
+
+#### Shutdown:
+- Break from the loop
+- Alert the console that this thread is terminating
+- Terminate exectution (dropping the MutexGuard)
+
 
