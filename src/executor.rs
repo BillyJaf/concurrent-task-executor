@@ -92,6 +92,7 @@ impl Executor {
         {
             let (lock, cond) = &*self.guarded_queue;
             let mut queue = lock.lock().unwrap();
+            println!("[SYS] Shutdown started");
             queue.set_shutdown();
             cond.notify_all();
         }
@@ -110,6 +111,7 @@ impl Executor {
         {
             let (lock, cond) = &*self.guarded_queue;
             let mut queue = lock.lock().unwrap();
+            println!("[SYS] Shutdown started");
             queue.set_empty_then_shutdown();
             cond.notify_all();
         }
