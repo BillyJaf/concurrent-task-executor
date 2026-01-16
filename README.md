@@ -1,3 +1,11 @@
+# Bounded Queue, Concurrent Task Executor
+
+A concurrent task executor with a bounded queue, made in Rust, that executes jobs asynchronously relative to the caller.
+
+## High-Level Description
+
+A pool of worker threads contend for access to a FIFO ring-buffer queue to gain ownership of (and then run) a user-submitted task. 
+
 ## API
 
 ### `Executor`
@@ -32,14 +40,86 @@ curr_queue_size(&self) -> usize;
 ```
 Retrieve the number of tasks in the backlog.
 
+## Example Usage
+### Code
+```rust
+fn main() {
+  let num_workers: u8 = 5;
+  let queue_size: usize = 5;
+  let mut executor= Executor::new(num_workers, queue_size);
+
+  let task = || {
+    println!("Hello, World!")
+  };
+
+  for _ in 0..5 {
+    executor.submit_task(task.clone());
+  }
+
+  executor.complete_started_tasks_and_shutdown();
+}
+```
+
+### Output
+```
+[SYS] Created worker 1
+[SYS] Created worker 2
+[SYS] Created worker 3
+[SYS] Created worker 4
+[SYS] Created worker 5
+[SYS] Worker 1 beginning task 1
+Hello, World!
+[SYS] Worker 1 finished task 1
+[SYS] Worker 4 beginning task 2
+Hello, World!
+[SYS] Worker 4 finished task 2
+[SYS] Worker 3 beginning task 3
+[USER] Shutdown requested, allowing assigned tasks to complete
+Hello, World!
+[SYS] Worker 3 finished task 3
+[SYS] Worker 5 beginning task 4
+Hello, World!
+[SYS] Worker 5 finished task 4
+[SYS] Worker 2 beginning task 5
+Hello, World!
+[SYS] Worker 2 finished task 5
+[SYS] Shutdown started
+[SYS] Worker 4 has shutdown
+[SYS] Worker 1 has shutdown
+[SYS] Worker 3 has shutdown
+[SYS] Worker 5 has shutdown
+[SYS] Worker 2 has shutdown
+[SYS] Shutdown complete
+```
+
+
+
 ## Modelling, Correctness,  Fairness
 
 The `Executor` struct consists of the following:   
 ```rust
 struct Executor {
-    tasks_submitted: usize,
-    workers: Vec<JoinHandle<()>>,
-    guarded_queue: Arc<(Mutex<Queue>, Condvar)>,
+  tasks_submitted: usize,
+  workers: Vec<JoinHandle<()>>,
+  guarded_queue: Arc<(Mutex<Queue>, Condvar)>,
+}
+```
+
+The `Queue` struct consists of the following:
+```rust
+struct Queue {
+  max_queue_size: usize,
+  shutdown: bool,
+  empty_then_shutdown: bool,
+  queue: VecDeque<Task>,
+}
+```
+
+And the Task struct consists of the following:
+```rust
+pub struct Task {
+  id: usize,
+  task: Box<dyn FnOnce() + Send + 'static>,
 }
 ```
 
@@ -54,48 +134,36 @@ Several invariants are enforced to ensure runtime correctness.
 ### Invariants
 
 - Once an `Executor` has been created, it may only be interacted with through exposed methods (`Executor::submit_task`, `Executor::complete_all_tasks_and_shutdown`, ...); the user may **NOT** change any fields through non-exposed methods.
-- Any field that contains data not atomically reference counted (`Arc<T>`) must **ONLY** be read and written to by the **owner thread**.
+- The `Queue` of jobs requires mutual exclusion for interaction - both the **owner thread** and any **worker thread** must hold the `Queue` `MutexGuard` to read from or write to the `Queue`.
 - Only the **owner thread** may signal the condition variable (`Condvar`) and it may not wait on this variable. Any **worker thread** may wait on this condition variable, but it must **NOT** signal it.
 
 Other invariants (such as ensuring mutual exclusion when accessing data guarded with a `Mutex` are ensured by the Rust Compiler and therefore do not need to be checked). Violating **ANY** of these invariants will result in **undefined behaviour**. Anyone that uses the `Executor` library in the intended way, with the exposed methods, should not violate any of these invariants.
 
-### Correctness
+With this model and these invariants in mind, it is useful to first explain the design choices made.
 
-The first invariant that must be upheld, '*Once an `Executor` has been created, it may only be interacted with through exposed methods*', must be enforced by the user - there is nothing to demonstrate here. However, to minimise the potential for user error, none of the fields in the `Executor` struct are marked `pub` and hence can only be interacted with through the intended methods.
+### Modelling and Correctness
 
-The second and third invariants:   
-- *Any field that contains data not atomically reference counted (`Arc<T>`) must **ONLY** be read and written to by the **owner thread***. 
-- *Only the **owner thread** may signal the condition variable (`Condvar`) and it may not wait on this variable. Any **worker thread** may wait on this condition variable, but it must **NOT** signal it.*.
+In the `Executor` struct, the only field that requires mutual exclusion is the `Queue`. A tuple that contains this guarded `Queue` and a condition variable `CondVar` is atomically reference counted in an `Arc`, allowing for references to the same tuple to be held across mutliple threads. This design decision is trivial - multiple threads want write access to the `Queue` to add or remove tasks and hence, if there was no mutual exclusion, dirty reads would occur. The `Queue` struct holds four fields: `max_queue_size`, `queue`, `shutdown` and `empty_then_shutdown`. The actual queue of tasks is implemented with `std::collections::VecDeque`. Since the `Executor` has a bounded-backlog of tasks, using a ring-buffer structure with the known capacity (`max_queue_size`) is trivial as it provides `O(1)` push to the tail and pop from the head. The representation of a `Task` (also trivially) contains a heap-allocated `id` along with a data-pointer and vtable-pointer (precisely what is required to call the passed closure). What is not trivial, is why the two fields `shutdown` and `empty_then_shutdown` are included in the struct and therefore guaranteed thread mutual exclusion. Interestingly, if these fields are not guarded, deadlock can occur. To see how, we may first inspect the `Executor::complete_started_tasks_and_shutdown` method:
 
-Can be confirmed by first analysing all methods that the **owner thread** may run and ensure that they never wait for the condition variable - they only signal it. Secondly, we may analyse the **worker thread** routine (which is consitent across all workers) and ensure that they don't access any fields that are not atomically reference counted and also that they only ever wait on the condition variable, they do not signal it.
-
-Upon inspection, the first of these claims is indeed true - there is no instance in the code of the **owner thread** waiting for the a condition variable. Instead, the only instance of waiting is found within the closure passed to spawned **worker threads**. For the second of these invariants, we may first look at the portion of the `Executor::new` method that is run by the **owner thread**:
-
-```rust 
-pub fn new(num_workers: u8, max_queue_size: usize) -> Self {
-        let queue: Queue = Queue::new(max_queue_size);
-        let mut workers: Vec<JoinHandle<()>> = Vec::with_capacity(max_queue_size);
-        let guarded_queue: Arc<(Mutex<Queue>, Condvar)> = Arc::new((Mutex::new(queue), Condvar::new()));
-
-        for worker_id in 1..num_workers+1 {
-
-            println!("[SYS] Created worker {}", worker_id);
-            let guarded_queue_clone: Arc<(Mutex<Queue>, Condvar)> = guarded_queue.clone();
-            let worker_handle: JoinHandle<()> = thread::spawn(move || { /* snip */ });
-            workers.push(worker_handle);
-        }
-
-        Executor { 
-            tasks_submitted: 0,
-            workers,
-            guarded_queue,
-        }
-    }
+```rust
+pub fn complete_started_tasks_and_shutdown(self) {
+  println!("[USER] Shutdown requested, allowing assigned tasks to complete");
+  {
+    let (lock, cond) = &*self.guarded_queue;
+    let mut queue = lock.lock().unwrap();
+    println!("[SYS] Shutdown started");
+    queue.set_shutdown();
+    cond.notify_all();
+  }
+  for worker in self.workers {
+    worker.join().unwrap();
+  }
+  println!("[SYS] Shutdown complete");
+}
 ```
+This method contends for the `MutexGuard` that protects the `Queue`. Upon acquiring the `MutexGuard`, set the `shutdown` `bool` in the `Queue` to true, notify all **worker thread**s that are waiting on `CondVar`, drop the `MutexGuard` and then join all of the **worker threads** (block the **owner thread** and wait for the workers to complete). Now we may look at the loop that is run by each of the **worker thread**s:
 
-What is moved into each **worker thread**'s closure (the removed snippet from above) is the following:
-
-```rust 
+```rust
 'find_task: loop {
     let task = {
         let (lock, cond): &(Mutex<Queue>, Condvar) = &*guarded_queue_clone;
@@ -130,38 +198,125 @@ What is moved into each **worker thread**'s closure (the removed snippet from ab
 println!("[SYS] Worker {} has shutdown", worker_id);
 ```
 
-Clearly, this code does not read from or write to any data that is not atomically reference counted. Furthermore, it does wait on the condition variable where necessary, but it never signals it - as required.   
+Lets consider the case where the **owner thread** has just executed `Executor::complete_started_tasks_and_shutdown`. Since the **owner thread** acquired the `Queue` `MutexGuard` before shutting down, we know that no **worker thread** has acquired this `MutexGuard`. Hence, we may split this into two cases:
+1. The **worker thread** is blocking while attempting to acquire the `MutexGuard`, or the **worker thread** is currently running a task (and will then try to contend for the `MutexGuard` after completing). In this case, upon acquiring the `MutexGuard`, the **owner thread** has already set `shutdown` to true - the **worker thread** will evalaute `queue.shutdown()` to `true` and `break` without running another task.
+2. The **worker thread** was waiting on `CondVar` while the **owner thread** was executing `Executor::complete_started_tasks_and_shutdown`. In this case, the **worker thread** will be notified and competes for the `MutexGuard` to continue. Upon acquiring, the **worker thread** will evalaute `queue.shutdown()` to `true` and `break` without running another task.
 
-Now that these invariants are satisfied (mostly by inspection) by the exposed methods, we may verify the correctness of the program. It is useful to explain the loop of the **worker thread** routine.
+In both cases, we see that no further tasks are assigned to **worker threads** and therefore completed - only tasks that have already been assigned are completed. Hence, the system is correct when the `shutdown` `bool` is guarded. Now, lets look at what would happen if we do not guard this variable. Consider:
 
-### Worker Thread
+The `Executor` struct consists of the following:   
+```rust
+struct Executor {
+  tasks_submitted: usize,
+  workers: Vec<JoinHandle<()>>,
+  guarded_queue: Arc<(Mutex<Queue>, Condvar)>,
+  shutdown: bool,
+}
+```
 
-The **worker thread** logic is as follows. It executes the following steps sequentially, jumping when necessary.
+The `Queue` struct consists of the following:
+```rust
+struct Queue {
+  max_queue_size: usize,
+  empty_then_shutdown: bool,
+  queue: VecDeque<Task>,
+}
+```
 
-#### Startup:
-- Obtains references to the Queue Mutex and Condvar
-- Attempts to gain exclusive access to the Queue, blocking until it obtains the MutexGuard (entering the critical region)
-- If the user has executed `Executor::complete_started_tasks_and_shutdown`, jump to `Shutdown`
+With method:
 
-#### Tasks in the Queue:
-- Retrieve and remove the first Task from the Queue
-- Alert the console that this thread is executing a Task
-- Execute Task
-- Alert the console that this thread has finished execution
-- Drop the MutexGuard
-- Jump to `Startup`
+```rust
+pub fn complete_started_tasks_and_shutdown(self) {
+  println!("[USER] Shutdown requested, allowing assigned tasks to complete");
+  {
+    let (_, cond) = &*self.guarded_queue;
+    println!("[SYS] Shutdown started");
+    queue.set_shutdown();
+    cond.notify_all();
+  }
+  for worker in self.workers {
+    worker.join().unwrap();
+  }
+  println!("[SYS] Shutdown complete");
+}
+```
 
-#### Empty Queue
-- If the user has executed `Executor::complete_all_tasks_and_shutdown`, jump to `Shutdown`
-- Otherwise, wait on the condition variable (releasing the MutexGuard) and, upon signal, regain the Queue MutexGuard
-- If the user has executed `Executor::complete_started_tasks_and_shutdown`, jump to `Shutdown`
-- Else, if there are Tasks in the Queue, jump to `Tasks in the Queue`
-- Else, jump to `Empty Queue`
+Consider the updated the critical region of each **worker thread**:
 
+```rust
+let task = {
+        let (lock, cond): &(Mutex<Queue>, Condvar) = &*guarded_queue_clone;
+        let mut queue: MutexGuard<'_, Queue> = lock.lock().unwrap();
 
-#### Shutdown:
-- Break from the loop
-- Alert the console that this thread is terminating
-- Terminate exectution (dropping the MutexGuard)
+        if shutdown {
+            break;
+        }
+
+        while queue.curr_queue_size() == 0 {
+
+            if queue.empty_then_shutdown() {
+                break 'find_task;
+            }
+
+            queue = cond.wait(queue).unwrap();
+
+            if shutdown {
+                break 'find_task;
+            }
+        }
+
+        let task: Task = queue.try_retrieve().unwrap();
+        println!("[SYS] Worker {} beginning task {}", worker_id, task.id());
+        task
+    };
+```
+By no longer requiring the **owner thread** to hold the `MutexGuard` to set the `shutdown` `bool`, it is possible for **worker thread**s to be executing this region of code while the **owner thread** is calling `Executor::complete_started_tasks_and_shutdown` which can result in a lost signal and a deadlock. To illustrate this, consider the following trace:
+
+The worker thread begins its loop, acquiring the lock and checking if the `Executor` has been shutdown - in this case it hasn't.   
+**worker thread**:
+```rust
+let (lock, cond): &(Mutex<Queue>, Condvar) = &*guarded_queue_clone;
+let mut queue: MutexGuard<'_, Queue> = lock.lock().unwrap();
+
+if shutdown {
+    break;
+}
+```
+
+Before continuing, the **worker thread** is preempted by the OS scheduler in favour of the **owner thread**. The **owner thread** calls `Executor::complete_started_tasks_and_shutdown` which runs the following.   
+**owner thread**:
+```rust
+println!("[USER] Shutdown requested, allowing assigned tasks to complete");
+{
+  let (_, cond) = &*self.guarded_queue;
+  println!("[SYS] Shutdown started");
+  queue.set_shutdown();
+  cond.notify_all();
+}
+for worker in self.workers {
+  worker.join().unwrap();
+}
+```
+
+The owner thread has now signalled to any **worker thread** waiting on the `CondVar` to wake up and contend for the `MutexGuard` - since our **worker thread** was not waiting, this does not affect it. The **owner thread** is now waiting for all **worker thread**s to finish and is blocking until this occurs. The OS scheduler begins to run our **worker thread** again.   
+**worker thread**:
+```rust
+while queue.curr_queue_size() == 0 {
+  if queue.empty_then_shutdown() {
+    break 'find_task;
+  }
+
+  queue = cond.wait(queue).unwrap();
+
+  if shutdown {
+    break 'find_task;
+  }
+}
+```
+
+Assume that there are no tasks in the `Queue`. The **worker thread checks if `queue.empty_then_shutdown()` has been set (which it hasn't) and then waits on the condition variable. Recall one of our invariants:
+- *Only the **owner thread** may signal the condition variable (`Condvar`) and it may not wait on this variable. Any **worker thread** may wait on this condition variable, but it must **NOT** signal it.*   
+
+Our **owner thread** has signalled the condition variable and is blocking until all **worker thread**s complete. However, this signal was lost and our **worker thread** is now waiting on a condition variable that will never be signalled (as the **owner thread** is blocking) which results in a deadlock as both threads require action from the other to continue. Hence, we must guard the `shutdown` `bool` behind the `Queue` `Mutex` and, with near identical logic, we must also guard the `empty_then_shutdown` `bool` behind this `Mutex` to prevent deadlock.
 
 
