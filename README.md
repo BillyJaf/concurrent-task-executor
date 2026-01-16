@@ -1,4 +1,4 @@
-# Bounded Queue, Concurrent Task Executor
+# Concurrent Task Executor with a Bounded Queue / Backlog
 
 A concurrent task executor with a bounded queue, made in Rust, that executes jobs asynchronously relative to the caller.
 
