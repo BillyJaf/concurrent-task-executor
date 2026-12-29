@@ -1,6 +1,11 @@
 [package]
-name = "async-exec"
-version = "0.1.0"
+name = "concurrent-task-executor"
+version = "0.2.0"
 edition = "2024"
+description = "Zero-dependency Rust concurrent task executor — bounded FIFO worker pool with backpressure and graceful shutdown."
+repository = "https://github.com/BillyJaf/concurrent-task-executor"
+readme = "README.md"
+keywords = ["concurrency", "thread-pool", "task-executor", "bounded-queue"]
+categories = ["concurrency"]
 
 [dependencies]
