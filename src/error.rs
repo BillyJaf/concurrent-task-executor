@@ -18,6 +18,23 @@ impl fmt::Display for ConfigError {
 impl error::Error for ConfigError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueError {
+    QueueFull,
+    ShuttingDown,
+}
+
+impl fmt::Display for QueueError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::QueueFull => write!(f, "queue is full"),
+            Self::ShuttingDown => write!(f, "executor is shutting down"),
+        }
+    }
+}
+
+impl error::Error for QueueError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmitError {
     ShuttingDown,
 }
@@ -82,3 +99,20 @@ impl fmt::Display for TaskError {
 }
 
 impl error::Error for TaskError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownError {
+    AlreadyDraining,
+    AlreadyClosed,
+}
+
+impl fmt::Display for ShutdownError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyDraining => write!(f, "queue already shutdown and draining"),
+            Self::AlreadyClosed => write!(f, "queue already shutdown and closed"),
+        }
+    }
+}
+
+impl error::Error for ShutdownError {}
