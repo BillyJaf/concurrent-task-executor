@@ -1,7 +1,122 @@
-use std::marker::PhantomData;
+//! Type-erased executable tasks and typed completion handles.
+//!
+//! # Responsibilities
+//! - `Task`: Internal, non-generic wrapper around a caller's closure and the
+//!   sending half of its oneshot channel. Created by `Producer`, stored in
+//!   `BoundedQueue`, and executed by a worker thread.
+//! - `TaskHandle<R>`: Public, typed handle holding the receiving half of the
+//!   channel so callers can block for the task's outcome.
+//!
+//! # Lifecycle & Data Flow
+//! A caller submits `F: FnOnce() -> R` to a `Producer`, which calls `Task::new`
+//! to mint a linked `(Task, TaskHandle<R>)` pair. The `Task` is enqueued and
+//! eventually run on a worker thread, sending `Ok(R)` or `Err(TaskError::Panicked)`
+//! back through the channel. If the `Task` is dropped before running (e.g., during
+//! immediate shutdown), the sender drops and `TaskHandle::join` observes
+//! `Err(TaskError::Cancelled)`.
 
-pub(crate) struct Task {}
+use std::fmt;
+use std::panic;
+use std::sync::mpsc;
 
+use crate::error::TaskError;
+
+/// A unit of work submitted to the queue for execution by a worker.
+///
+/// # Design Notes
+/// - `Task` is non-generic because tasks are stored together in a single queue:
+///   every entry must have one fixed size and concrete type, even when submitted
+///   closures capture different data and return different types.
+/// - The inner closure is `FnOnce()` because each task runs at most once, `Send`
+///   because ownership moves from the producer through the queue to a worker thread,
+///   and `'static` because it cannot borrow non-`'static` references that could
+///   dangle before execution.
+pub(crate) struct Task {
+    job: Box<dyn FnOnce() + Send + 'static>,
+}
+
+impl Task {
+    /// Creates a `Task` paired with its corresponding `TaskHandle<R>`.
+    ///
+    /// # Type Bounds
+    /// - `F`: `FnOnce() -> R` because the closure executes at most once; `Send`
+    ///   because it moves from the producer through the queue to a worker thread;
+    ///   `'static` because it must own its captures (or hold only `'static`
+    ///   references) so nothing can dangle before execution.
+    /// - `R`: `Send` because the return value travels over a channel from the
+    ///   worker back to the caller; `'static` because the channel's `sender` is
+    ///   captured inside the `'static` boxed closure and `R` cannot borrow
+    ///   short-lived stack data across threads.
+    ///
+    /// # Returns
+    /// - `Self`: The type-erased `Task` to enqueue for a worker.
+    /// - `TaskHandle<R>`: The handle holding the channel receiver so the caller
+    ///   can await the task's outcome.
+    pub(crate) fn new<F, R>(f: F) -> (Self, TaskHandle<R>)
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        // `sync_channel(1)` bounds the channel to the single outcome message
+        // while letting the worker send without blocking before `join` is called.
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let job = Box::new(move || {
+            // Isolate panics inside `catch_unwind` so a panicking task never terminates
+            // its worker thread. `AssertUnwindSafe` is required because arbitrary user
+            // closures `F` are not constrained to implement `UnwindSafe`.
+            let outcome =
+                panic::catch_unwind(panic::AssertUnwindSafe(f)).map_err(|_| TaskError::Panicked);
+
+            // `send` only fails if the `TaskHandle` was dropped (fire-and-forget),
+            // in which case no caller is waiting for the outcome.
+            let _ = sender.send(outcome);
+        });
+        (Self { job }, TaskHandle { receiver })
+    }
+
+    /// Runs the `Task` and delivers its outcome to the paired `TaskHandle`.
+    ///
+    /// Takes `self` by value so a `Task` can only be executed once. Any unwinding
+    /// panic inside the user closure is caught and isolated rather than escaping
+    /// to the worker thread.
+    pub(crate) fn run(self) {
+        (self.job)();
+    }
+}
+
+/// A handle to a submitted task's eventual outcome.
+///
+/// Returned by task submission methods on `Executor` and `Producer`.
+///
+/// # Lifecycle
+/// - Call [`TaskHandle::join`] to block the current thread until the task
+///   completes and retrieve its `Result<R, TaskError>`.
+/// - Dropping a `TaskHandle<R>` without calling `join` detaches the caller
+///   (fire-and-forget): the task still runs normally, and its output is
+///   silently discarded when finished.
 pub struct TaskHandle<R> {
-    _marker: PhantomData<R>,
+    receiver: mpsc::Receiver<Result<R, TaskError>>,
+}
+
+impl<R> TaskHandle<R> {
+    /// Blocks the current thread until the task finishes and returns its outcome.
+    ///
+    /// Consumes `self` by value so a task's owned output `R` can only be
+    /// retrieved once.
+    ///
+    /// # Errors
+    /// - [`TaskError::Panicked`]: The task panicked during execution.
+    /// - [`TaskError::Cancelled`]: The task was discarded from the queue before
+    ///   starting (for example, during immediate shutdown).
+    pub fn join(self) -> Result<R, TaskError> {
+        self.receiver.recv().unwrap_or(Err(TaskError::Cancelled))
+    }
+}
+
+// Implemented manually instead of `#[derive(Debug)]` to avoid an unnecessary
+// `R: Debug` bound and to keep the internal `receiver` field opaque.
+impl<R> fmt::Debug for TaskHandle<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TaskHandle").finish_non_exhaustive()
+    }
 }
