@@ -1,20 +1,7 @@
-pub struct Task {
-    id: usize,
-    task: Box<dyn FnOnce() + Send + 'static>,
-}
+use std::marker::PhantomData;
 
-impl Task {
-    pub fn new<T, R>(task_id: usize, task: T) -> Self 
-        where T: FnOnce() -> R + Send + 'static
-    {
-        Task { id: task_id, task: Box::new(move || { let _ = task(); }) }
-    }
+pub(crate) struct Task {}
 
-    pub fn id(&self) -> usize {
-        self.id
-    }
-
-    pub fn run(self) {
-        (self.task)();
-    }
+pub struct TaskHandle<R> {
+    _marker: PhantomData<R>,
 }
