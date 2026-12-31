@@ -1,8 +1,9 @@
-use std::collections::{VecDeque};
+use std::collections::VecDeque;
+use std::mem::take;
 use std::sync::{Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::error::{QueueError, ShutdownError, SubmitError, SubmitTimeoutError, TrySubmitError};
+use crate::error::{ShutdownError, SubmitError, SubmitTimeoutError, TrySubmitError};
 use crate::task::Task;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,45 +13,70 @@ enum LifecycleState {
     Stopping,
 }
 
+enum QueuePushError {
+    Full(Task),
+    ShuttingDown(Task),
+}
+
+enum QueuePopError {
+    Empty,
+    Drained,
+    Stopping,
+}
+
 struct Queue {
     lifecycle: LifecycleState,
-    deq: VecDeque<Task>,
+    tasks: VecDeque<Task>,
 }
 
 impl Queue {
     fn new(capacity: usize) -> Self {
         Self {
             lifecycle: LifecycleState::Running,
-            deq: VecDeque::with_capacity(capacity),
+            tasks: VecDeque::with_capacity(capacity),
         }
     }
 
     fn len(&self) -> usize {
-        self.deq.len()
+        self.tasks.len()
     }
 
-    fn push(&mut self, task: Task, capacity: usize) -> Result<(), QueueError> {
+    fn try_push(&mut self, task: Task, capacity: usize) -> Result<(), QueuePushError> {
         if self.lifecycle != LifecycleState::Running {
-            Err(QueueError::ShuttingDown)
-        } else if self.deq.len() == capacity {
-            Err(QueueError::QueueFull)
+            Err(QueuePushError::ShuttingDown(task))
+        } else if self.tasks.len() == capacity {
+            Err(QueuePushError::Full(task))
         } else {
-            Ok(self.deq.push_back(task))
+            self.tasks.push_back(task);
+            Ok(())
         }
     }
 
-    fn pop(&mut self) -> Option<Task> {
-        self.deq.pop_front()
+    fn try_pop(&mut self) -> Result<Task, QueuePopError> {
+        if self.lifecycle == LifecycleState::Stopping {
+            return Err(QueuePopError::Stopping);
+        }
+
+        match self.tasks.pop_front() {
+            None => {
+                if self.lifecycle == LifecycleState::Draining {
+                    Err(QueuePopError::Drained)
+                } else {
+                    Err(QueuePopError::Empty)
+                }
+            }
+            Some(task) => Ok(task),
+        }
     }
 
-    fn clear(&mut self) {
-        self.deq.clear()
+    fn take_all(&mut self) -> VecDeque<Task> {
+        take(&mut self.tasks)
     }
 
-    fn set_lifecycle(&mut self, lifecycle_state: LifecycleState) -> Result<(), ShutdownError> {
+    fn set_lifecycle(&mut self, next_state: LifecycleState) -> Result<(), ShutdownError> {
         match self.lifecycle {
             LifecycleState::Running => {
-                self.lifecycle = lifecycle_state;
+                self.lifecycle = next_state;
                 Ok(())
             }
             LifecycleState::Draining => Err(ShutdownError::AlreadyDraining),
@@ -60,68 +86,168 @@ impl Queue {
 }
 
 pub(crate) struct BoundedQueue {
-    guarded_queue: Mutex<Queue>,
-    non_empty_queue: Condvar,
-    non_full_queue: Condvar,
+    queue: Mutex<Queue>,
+    not_empty: Condvar,
+    not_full: Condvar,
     capacity: usize,
 }
 
 impl BoundedQueue {
-    pub fn new(capacity: usize) -> Self {
-        todo!();
+    pub(crate) fn new(capacity: usize) -> Self {
+        let queue = Mutex::new(Queue::new(capacity));
+        let not_empty = Condvar::new();
+        let not_full = Condvar::new();
+        Self {
+            queue,
+            not_empty,
+            not_full,
+            capacity,
+        }
     }
 
-    pub fn len(&self) -> usize {
-        let queue = self.guarded_queue.lock().unwrap();
+    pub(crate) fn len(&self) -> usize {
+        let queue = self.queue.lock().unwrap();
         queue.len()
     }
 
-    pub fn capacity(&self) -> usize {
+    pub(crate) fn capacity(&self) -> usize {
         self.capacity
     }
 
-    pub fn submit_task(&self, task: Task) -> Result<(), SubmitError> {
-        todo!();
-    }
-
-    pub fn try_submit_task(&self, task: Task) -> Result<(), TrySubmitError> {
-        todo!();
-    }
-
-    pub fn try_submit_task_with_timeout(
-        &self,
-        task: Task,
-        timeout_duration: Duration,
-    ) -> Result<(), SubmitTimeoutError> {
-        todo!();
-    }
-
-    pub fn withdraw_task(&self) -> Option<Task> {
-        todo!();
-    }
-
-    pub fn set_shutdown_now(&self) -> Result<(), ShutdownError> {
-        let result;
-        {
-            let mut queue = self.guarded_queue.lock().unwrap();
-            result = queue.set_lifecycle(LifecycleState::Stopping);
-            if result.is_ok() {
-                queue.clear();
+    pub(crate) fn submit_task(&self, mut task: Task) -> Result<(), SubmitError> {
+        let mut queue = self.queue.lock().unwrap();
+        loop {
+            match queue.try_push(task, self.capacity) {
+                Ok(()) => {
+                    drop(queue);
+                    self.not_empty.notify_one();
+                    return Ok(());
+                }
+                Err(QueuePushError::ShuttingDown(rejected)) => {
+                    drop(queue);
+                    rejected.safe_drop();
+                    return Err(SubmitError::ShuttingDown);
+                }
+                Err(QueuePushError::Full(returned)) => {
+                    task = returned;
+                    queue = self.not_full.wait(queue).unwrap();
+                }
             }
         }
-        self.non_empty_queue.notify_all();
-        self.non_full_queue.notify_all();
+    }
+
+    pub(crate) fn try_submit_task(&self, task: Task) -> Result<(), TrySubmitError> {
+        let result;
+        {
+            let mut queue = self.queue.lock().unwrap();
+            result = queue.try_push(task, self.capacity);
+        }
+        match result {
+            Ok(()) => {
+                self.not_empty.notify_one();
+                Ok(())
+            }
+            Err(QueuePushError::ShuttingDown(rejected)) => {
+                rejected.safe_drop();
+                Err(TrySubmitError::ShuttingDown)
+            }
+            Err(QueuePushError::Full(rejected)) => {
+                rejected.safe_drop();
+                Err(TrySubmitError::QueueFull)
+            }
+        }
+    }
+
+    pub(crate) fn submit_task_timeout(
+        &self,
+        mut task: Task,
+        timeout: Duration,
+    ) -> Result<(), SubmitTimeoutError> {
+        let deadline = Instant::now().checked_add(timeout);
+        let mut queue = self.queue.lock().unwrap();
+        loop {
+            match queue.try_push(task, self.capacity) {
+                Ok(()) => {
+                    drop(queue);
+                    self.not_empty.notify_one();
+                    return Ok(());
+                }
+                Err(QueuePushError::ShuttingDown(rejected)) => {
+                    drop(queue);
+                    rejected.safe_drop();
+                    return Err(SubmitTimeoutError::ShuttingDown);
+                }
+                Err(QueuePushError::Full(returned)) => {
+                    task = returned;
+                    match deadline {
+                        Some(deadline) => {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                drop(queue);
+                                task.safe_drop();
+                                return Err(SubmitTimeoutError::TimedOut);
+                            }
+                            queue = self.not_full.wait_timeout(queue, remaining).unwrap().0;
+                        }
+                        None => {
+                            queue = self.not_full.wait(queue).unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn withdraw_task(&self) -> Option<Task> {
+        let mut queue = self.queue.lock().unwrap();
+        loop {
+            match queue.try_pop() {
+                Ok(task) => {
+                    drop(queue);
+                    self.not_full.notify_one();
+                    return Some(task);
+                }
+                Err(QueuePopError::Stopping) => {
+                    return None;
+                }
+                Err(QueuePopError::Drained) => {
+                    return None;
+                }
+                Err(QueuePopError::Empty) => {
+                    queue = self.not_empty.wait(queue).unwrap();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn set_shutdown_now(&self) -> Result<(), ShutdownError> {
+        let result;
+        let mut cancelled_tasks = VecDeque::new();
+        {
+            let mut queue = self.queue.lock().unwrap();
+            result = queue.set_lifecycle(LifecycleState::Stopping);
+            if result.is_ok() {
+                cancelled_tasks = queue.take_all();
+            }
+        }
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
+
+        while let Some(task) = cancelled_tasks.pop_front() {
+            task.safe_drop();
+        }
+
         result
     }
 
-    pub fn set_shutdown_drain(&self) -> Result<(), ShutdownError> {
+    pub(crate) fn set_shutdown_drain(&self) -> Result<(), ShutdownError> {
         let result;
         {
-            let mut queue = self.guarded_queue.lock().unwrap();
+            let mut queue = self.queue.lock().unwrap();
             result = queue.set_lifecycle(LifecycleState::Draining);
         }
-        self.non_empty_queue.notify_all();
-        self.non_full_queue.notify_all();
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
         result
     }
 }

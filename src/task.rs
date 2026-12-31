@@ -82,6 +82,12 @@ impl Task {
     pub(crate) fn run(self) {
         (self.job)();
     }
+
+    pub(crate) fn safe_drop(self) {
+        let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            drop(self);
+        }));
+    }
 }
 
 /// A handle to a submitted task's eventual outcome.
