@@ -68,7 +68,10 @@ fn shutdown_drain_completes_all_queued_tasks() {
     // Start draining on another thread and wait until the queue enters `Draining`
     // (a blocking `submit` on the full queue wakes as soon as `Draining` is set).
     let shutdown_thread = thread::spawn(move || executor.shutdown_drain());
-    assert_eq!(producer.submit(|| ()).unwrap_err(), SubmitError::ShuttingDown);
+    assert_eq!(
+        producer.submit(|| ()).unwrap_err(),
+        SubmitError::ShuttingDown
+    );
 
     // Release the worker and let `shutdown_drain` finish every queued task.
     release_tx.send(()).unwrap();
@@ -387,7 +390,10 @@ fn drop_defaults_to_draining_queued_tasks() {
 
     // Drop `executor` on another thread and wait until `Drop` starts draining.
     let drop_thread = thread::spawn(move || drop(executor));
-    assert_eq!(producer.submit(|| ()).unwrap_err(), SubmitError::ShuttingDown);
+    assert_eq!(
+        producer.submit(|| ()).unwrap_err(),
+        SubmitError::ShuttingDown
+    );
 
     release_tx.send(()).unwrap();
     drop_thread.join().unwrap();
@@ -508,7 +514,10 @@ fn set_drop_policy_overrides_drop_behaviour() {
         let h2 = producer.try_submit(|| 30).unwrap();
         let drop_thread = thread::spawn(move || drop(executor));
 
-        assert_eq!(producer.submit(|| ()).unwrap_err(), SubmitError::ShuttingDown);
+        assert_eq!(
+            producer.submit(|| ()).unwrap_err(),
+            SubmitError::ShuttingDown
+        );
         release_tx.send(()).unwrap();
         drop_thread.join().unwrap();
 
@@ -554,7 +563,10 @@ fn drop_during_panic_unwind_joins_workers_safely() {
         // so `Drop` (defaulting to `Drain`) finishes the queued task and joins cleanly.
         let watcher = producer.clone();
         unblocker = Some(thread::spawn(move || {
-            assert_eq!(watcher.submit(|| ()).unwrap_err(), SubmitError::ShuttingDown);
+            assert_eq!(
+                watcher.submit(|| ()).unwrap_err(),
+                SubmitError::ShuttingDown
+            );
             release_tx.send(()).unwrap();
         }));
 

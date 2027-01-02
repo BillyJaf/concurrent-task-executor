@@ -139,45 +139,92 @@ impl<R> fmt::Debug for TaskHandle<R> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use super::*;
+
+    struct PanickingDrop;
+
+    impl Drop for PanickingDrop {
+        fn drop(&mut self) {
+            panic!("intentional panic during Drop");
+        }
+    }
+
     // Verifies that running a `Task` delivers `Ok(value)` to its paired
     // `TaskHandle::join`.
     #[test]
-    #[ignore = "not yet implemented"]
     fn run_delivers_ok_outcome_to_handle() {
-        todo!()
+        let (int_task, int_handle) = Task::new(|| 42_usize);
+        int_task.run();
+        assert_eq!(int_handle.join(), Ok(42));
+
+        let (string_task, string_handle) = Task::new(|| String::from("completed"));
+        string_task.run();
+        assert_eq!(string_handle.join(), Ok(String::from("completed")));
     }
 
     // Verifies that a panicking closure inside `Task::run` is caught rather
     // than unwinding out of `run`, and delivers `Err(TaskError::Panicked)` to
     // the paired `TaskHandle`.
     #[test]
-    #[ignore = "not yet implemented"]
     fn run_catches_panic_and_delivers_panicked_error() {
-        todo!()
+        let (task, handle) = Task::new(|| -> usize {
+            panic!("intentional task panic");
+        });
+
+        task.run();
+        assert_eq!(handle.join(), Err(TaskError::Panicked));
     }
 
     // Verifies that dropping `TaskHandle` before calling `Task::run` allows the
     // task to execute cleanly and silently ignores the closed-channel send error.
     #[test]
-    #[ignore = "not yet implemented"]
     fn run_with_dropped_handle_ignores_send_error() {
-        todo!()
+        let executed = Arc::new(AtomicBool::new(false));
+        let executed_in_task = Arc::clone(&executed);
+
+        let (task, handle) = Task::new(move || {
+            executed_in_task.store(true, Ordering::Release);
+            99_usize
+        });
+
+        drop(handle);
+        task.run();
+
+        assert!(executed.load(Ordering::Acquire));
     }
 
     // Verifies that dropping an unrun `Task` closes the channel sender so
     // `TaskHandle::join` returns `Err(TaskError::Cancelled)`.
     #[test]
-    #[ignore = "not yet implemented"]
     fn dropping_unrun_task_resolves_handle_with_cancelled() {
-        todo!()
+        let executed = Arc::new(AtomicBool::new(false));
+        let executed_in_task = Arc::clone(&executed);
+
+        let (task, handle) = Task::new(move || {
+            executed_in_task.store(true, Ordering::Release);
+            7_usize
+        });
+
+        drop(task);
+
+        assert_eq!(handle.join(), Err(TaskError::Cancelled));
+        assert!(!executed.load(Ordering::Acquire));
     }
 
     // Verifies that `Task::safe_drop` swallows a panic raised by a captured
     // value's `Drop` implementation without unwinding and still resolves the
     // paired `TaskHandle` with `Err(TaskError::Cancelled)`.
     #[test]
-    #[ignore = "not yet implemented"]
     fn safe_drop_swallows_panicking_capture_drop_and_cancels_handle() {
-        todo!()
+        let guard = PanickingDrop;
+        let (task, handle) = Task::new(move || drop(guard));
+
+        task.safe_drop();
+        assert_eq!(handle.join(), Err(TaskError::Cancelled));
     }
 }

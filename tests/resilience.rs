@@ -213,9 +213,7 @@ fn high_contention_mixed_submission_and_panics_stress() {
                 let counter = Arc::clone(&executed_ok);
 
                 let task = move || -> usize {
-                    if should_panic {
-                        panic!("stress task panic");
-                    }
+                    assert!(!should_panic, "stress task panic");
                     counter.fetch_add(1, Ordering::Relaxed);
                     i
                 };

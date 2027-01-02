@@ -146,20 +146,74 @@ impl error::Error for ShutdownError {}
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     // Verifies that every variant of `ConfigError`, `SubmitError`,
     // `TrySubmitError`, `SubmitTimeoutError`, `TaskError`, and `ShutdownError`
     // formats to a non-empty, human-readable `Display` message.
     #[test]
-    #[ignore = "not yet implemented"]
     fn error_display_messages_are_non_empty_and_descriptive() {
-        todo!()
+        let cases: [(&dyn fmt::Display, &str); 11] = [
+            (
+                &ConfigError::ZeroWorkers,
+                "worker count must be greater than zero",
+            ),
+            (
+                &ConfigError::ZeroQueueCapacity,
+                "queue capacity must be greater than zero",
+            ),
+            (&SubmitError::ShuttingDown, "executor is shutting down"),
+            (&TrySubmitError::QueueFull, "task queue is full"),
+            (&TrySubmitError::ShuttingDown, "executor is shutting down"),
+            (&SubmitTimeoutError::TimedOut, "task submission timed out"),
+            (
+                &SubmitTimeoutError::ShuttingDown,
+                "executor is shutting down",
+            ),
+            (&TaskError::Panicked, "task panicked"),
+            (&TaskError::Cancelled, "task cancelled"),
+            (
+                &ShutdownError::AlreadyDraining,
+                "queue already shutdown and draining",
+            ),
+            (
+                &ShutdownError::AlreadyClosed,
+                "queue already shutdown and closed",
+            ),
+        ];
+
+        for (err, expected) in cases {
+            let rendered = err.to_string();
+            assert_ne!(rendered.trim(), "");
+            assert_eq!(rendered, expected);
+        }
     }
 
     // Verifies that every error enum implements `std::error::Error` and can be
     // boxed or referenced as `&dyn std::error::Error`.
     #[test]
-    #[ignore = "not yet implemented"]
     fn all_error_types_implement_std_error() {
-        todo!()
+        fn assert_error(err: &dyn error::Error) {
+            assert_ne!(err.to_string(), "");
+            assert!(err.source().is_none());
+        }
+
+        let errors: Vec<Box<dyn error::Error>> = vec![
+            Box::new(ConfigError::ZeroWorkers),
+            Box::new(ConfigError::ZeroQueueCapacity),
+            Box::new(SubmitError::ShuttingDown),
+            Box::new(TrySubmitError::QueueFull),
+            Box::new(TrySubmitError::ShuttingDown),
+            Box::new(SubmitTimeoutError::TimedOut),
+            Box::new(SubmitTimeoutError::ShuttingDown),
+            Box::new(TaskError::Panicked),
+            Box::new(TaskError::Cancelled),
+            Box::new(ShutdownError::AlreadyDraining),
+            Box::new(ShutdownError::AlreadyClosed),
+        ];
+
+        for err in &errors {
+            assert_error(err.as_ref());
+        }
     }
 }

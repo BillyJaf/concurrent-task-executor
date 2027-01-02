@@ -340,10 +340,7 @@ impl BoundedQueue {
                     self.not_full.notify_one();
                     return Some(task);
                 }
-                Err(QueuePopError::Stopping) => {
-                    return None;
-                }
-                Err(QueuePopError::Drained) => {
+                Err(QueuePopError::Stopping | QueuePopError::Drained) => {
                     return None;
                 }
                 Err(QueuePopError::Empty) => {
@@ -376,8 +373,10 @@ impl BoundedQueue {
         }
         // Broadcast to both condition variables so idle workers exit and blocked
         // producers wake immediately with `ShuttingDown`.
-        self.not_empty.notify_all();
-        self.not_full.notify_all();
+        if result.is_ok() {
+            self.not_empty.notify_all();
+            self.not_full.notify_all();
+        }
 
         while let Some(task) = cancelled_tasks.pop_front() {
             task.safe_drop();
@@ -413,55 +412,203 @@ impl BoundedQueue {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::error::TaskError;
+
+    struct PanickingDrop;
+
+    impl Drop for PanickingDrop {
+        fn drop(&mut self) {
+            panic!("intentional panic during Drop");
+        }
+    }
+
     // Verifies that pushing and withdrawing tasks on `BoundedQueue` preserves
     // strict FIFO ordering and keeps `len()` and `capacity()` accurate.
     #[test]
-    #[ignore = "not yet implemented"]
     fn queue_preserves_fifo_order_and_tracks_len() {
-        todo!()
+        let capacity = 4;
+        let queue = BoundedQueue::new(capacity);
+        let execution_order = Arc::new(Mutex::new(Vec::with_capacity(capacity)));
+
+        assert_eq!(queue.capacity(), capacity);
+        assert_eq!(queue.len(), 0);
+
+        let mut handles = Vec::with_capacity(capacity);
+        for i in 0..capacity {
+            let order = Arc::clone(&execution_order);
+            let (task, handle) = Task::new(move || {
+                order.lock().unwrap().push(i);
+                i
+            });
+            assert_eq!(queue.try_submit_task(task), Ok(()));
+            assert_eq!(queue.len(), i + 1);
+            handles.push(handle);
+        }
+
+        for (expected, handle) in handles.into_iter().enumerate() {
+            let task = queue.withdraw_task().unwrap();
+            assert_eq!(queue.len(), capacity - expected - 1);
+            task.run();
+            assert_eq!(handle.join(), Ok(expected));
+        }
+
+        let expected_order: Vec<usize> = (0..capacity).collect();
+        assert_eq!(*execution_order.lock().unwrap(), expected_order);
+        assert_eq!(queue.len(), 0);
+        assert_eq!(queue.capacity(), capacity);
     }
 
     // Verifies that `try_submit_task` returns `Err(TrySubmitError::QueueFull)`
     // when at capacity and calls `safe_drop` on the rejected task so its
     // `TaskHandle` resolves with `Err(TaskError::Cancelled)`.
     #[test]
-    #[ignore = "not yet implemented"]
     fn try_submit_task_rejects_when_full_and_cancels_rejected_task() {
-        todo!()
+        let capacity = 2;
+        let queue = BoundedQueue::new(capacity);
+
+        let (t1, h1) = Task::new(|| 1_usize);
+        let (t2, h2) = Task::new(|| 2_usize);
+        let (t3, h3) = Task::new(|| 3_usize);
+
+        assert_eq!(queue.try_submit_task(t1), Ok(()));
+        assert_eq!(queue.try_submit_task(t2), Ok(()));
+        assert_eq!(queue.try_submit_task(t3), Err(TrySubmitError::QueueFull));
+        assert_eq!(queue.len(), capacity);
+        assert_eq!(h3.join(), Err(TaskError::Cancelled));
+
+        queue.withdraw_task().unwrap().run();
+        queue.withdraw_task().unwrap().run();
+        assert_eq!(h1.join(), Ok(1));
+        assert_eq!(h2.join(), Ok(2));
+        assert_eq!(queue.len(), 0);
     }
 
     // Verifies that after `set_shutdown_drain`, `withdraw_task` continues
     // yielding already-queued tasks in FIFO order and returns `None` once empty.
     #[test]
-    #[ignore = "not yet implemented"]
     fn withdraw_task_drains_remaining_tasks_then_returns_none() {
-        todo!()
+        let task_count = 3;
+        let queue = BoundedQueue::new(task_count);
+        let execution_order = Arc::new(Mutex::new(Vec::with_capacity(task_count)));
+
+        let mut handles = Vec::with_capacity(task_count);
+        for i in 0..task_count {
+            let order = Arc::clone(&execution_order);
+            let (task, handle) = Task::new(move || {
+                order.lock().unwrap().push(i);
+                i
+            });
+            assert_eq!(queue.try_submit_task(task), Ok(()));
+            handles.push(handle);
+        }
+
+        assert_eq!(queue.set_shutdown_drain(), Ok(()));
+
+        for (expected, handle) in handles.into_iter().enumerate() {
+            let task = queue.withdraw_task().unwrap();
+            task.run();
+            assert_eq!(handle.join(), Ok(expected));
+        }
+
+        assert_eq!(queue.len(), 0);
+        assert!(queue.withdraw_task().is_none());
+        assert!(queue.withdraw_task().is_none());
+        assert_eq!(*execution_order.lock().unwrap(), vec![0, 1, 2]);
     }
 
     // Verifies that `set_shutdown_now` empties the buffer, causes `withdraw_task`
     // to immediately return `None`, and cancels every previously queued task's
     // `TaskHandle` with `Err(TaskError::Cancelled)`.
     #[test]
-    #[ignore = "not yet implemented"]
     fn set_shutdown_now_clears_queue_and_cancels_unstarted_tasks() {
-        todo!()
+        let task_count = 3;
+        let queue = BoundedQueue::new(4);
+
+        let mut handles = Vec::with_capacity(task_count);
+        for i in 0..task_count {
+            let (task, handle) = Task::new(move || i);
+            assert_eq!(queue.try_submit_task(task), Ok(()));
+            handles.push(handle);
+        }
+        assert_eq!(queue.len(), task_count);
+
+        assert_eq!(queue.set_shutdown_now(), Ok(()));
+        assert_eq!(queue.len(), 0);
+        assert!(queue.withdraw_task().is_none());
+
+        for handle in handles {
+            assert_eq!(handle.join(), Err(TaskError::Cancelled));
+        }
     }
 
     // Verifies that calling `set_shutdown_drain` or `set_shutdown_now` after
     // leaving `Running` returns `Err(ShutdownError::AlreadyDraining)` or
     // `Err(ShutdownError::AlreadyClosed)` respectively.
     #[test]
-    #[ignore = "not yet implemented"]
     fn repeated_shutdown_transitions_return_expected_errors() {
-        todo!()
+        let drain_queue = BoundedQueue::new(2);
+        assert_eq!(drain_queue.set_shutdown_drain(), Ok(()));
+        assert_eq!(
+            drain_queue.set_shutdown_drain(),
+            Err(ShutdownError::AlreadyDraining)
+        );
+        assert_eq!(
+            drain_queue.set_shutdown_now(),
+            Err(ShutdownError::AlreadyDraining)
+        );
+
+        let stop_queue = BoundedQueue::new(2);
+        assert_eq!(stop_queue.set_shutdown_now(), Ok(()));
+        assert_eq!(
+            stop_queue.set_shutdown_now(),
+            Err(ShutdownError::AlreadyClosed)
+        );
+        assert_eq!(
+            stop_queue.set_shutdown_drain(),
+            Err(ShutdownError::AlreadyClosed)
+        );
     }
 
     // Verifies that dropping tasks whose captured values panic in `Drop` during
     // `try_submit_task` rejection or `set_shutdown_now` cancellation does not
     // poison `BoundedQueue`'s internal mutex.
     #[test]
-    #[ignore = "not yet implemented"]
     fn safe_drop_on_rejected_and_cancelled_tasks_does_not_poison_mutex() {
-        todo!()
+        let queue = BoundedQueue::new(1);
+
+        let queued_guard = PanickingDrop;
+        let (queued_task, queued_handle) = Task::new(move || drop(queued_guard));
+        assert_eq!(queue.try_submit_task(queued_task), Ok(()));
+
+        // Rejection while full drops the task outside the lock via `safe_drop`.
+        let rejected_full_guard = PanickingDrop;
+        let (rejected_full_task, rejected_full_handle) =
+            Task::new(move || drop(rejected_full_guard));
+        assert_eq!(
+            queue.try_submit_task(rejected_full_task),
+            Err(TrySubmitError::QueueFull)
+        );
+        assert_eq!(rejected_full_handle.join(), Err(TaskError::Cancelled));
+        assert_eq!(queue.len(), 1);
+
+        // Immediate shutdown cancels and drops the queued task outside the lock.
+        assert_eq!(queue.set_shutdown_now(), Ok(()));
+        assert_eq!(queued_handle.join(), Err(TaskError::Cancelled));
+        assert_eq!(queue.len(), 0);
+        assert!(queue.withdraw_task().is_none());
+
+        // Rejection after shutdown also drops outside the lock without poisoning.
+        let rejected_shutdown_guard = PanickingDrop;
+        let (rejected_shutdown_task, rejected_shutdown_handle) =
+            Task::new(move || drop(rejected_shutdown_guard));
+        assert_eq!(
+            queue.try_submit_task(rejected_shutdown_task),
+            Err(TrySubmitError::ShuttingDown)
+        );
+        assert_eq!(rejected_shutdown_handle.join(), Err(TaskError::Cancelled));
+        assert_eq!(queue.len(), 0);
     }
 }

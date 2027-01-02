@@ -104,6 +104,7 @@ impl Executor {
     /// Configures the [`ShutdownPolicy`] used if this `Executor` is dropped
     /// without an explicit shutdown call, returning `self` for builder-style
     /// chaining.
+    #[must_use]
     pub fn with_drop_policy(mut self, policy: ShutdownPolicy) -> Self {
         self.drop_policy = policy;
         self
@@ -117,6 +118,7 @@ impl Executor {
 
     /// Mints a new `Clone`-able [`Producer`] handle linked to this executor's
     /// bounded queue.
+    #[must_use]
     pub fn producer(&self) -> Producer {
         Producer::new(self.bounded_queue.clone())
     }
@@ -172,10 +174,12 @@ impl Executor {
         // is non-empty only before the single shutdown transition runs.
         match policy {
             ShutdownPolicy::Drain => {
-                let _ = self.bounded_queue.set_shutdown_drain();
+                let result = self.bounded_queue.set_shutdown_drain();
+                debug_assert!(result.is_ok());
             }
             ShutdownPolicy::Now => {
-                let _ = self.bounded_queue.set_shutdown_now();
+                let result = self.bounded_queue.set_shutdown_now();
+                debug_assert!(result.is_ok());
             }
         }
 
