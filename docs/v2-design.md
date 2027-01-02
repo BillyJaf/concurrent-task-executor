@@ -60,7 +60,7 @@ The **`Executor`** is the top-level owner that creates the bounded queue, spawns
 
 ### What Worked Well (Carry Forward)
 
-- **Clean modular decomposition:** Separating executor orchestration, bounded FIFO queueing, and type-erased tasks kept the core architecture simple and dependency-free.
+- **Clean modular decomposition:** Separating executor orchestration, bounded FIFO queuing, and type-erased tasks kept the core architecture simple and dependency-free.
 - **Sound wakeup & shutdown discipline:** Guarding shutdown state under the same mutex as the queue prevented lost shutdown signals, while releasing the lock prior to running tasks enabled true parallel execution across workers.
 - **Dual shutdown semantics:** Distinguishing between *drain all queued work* and *finish only already-started work* gave callers meaningful lifecycle control.
 
@@ -180,7 +180,7 @@ The shared bounded queue (`Arc<BoundedQueue>`) encapsulates a single `Mutex<Queu
 
 ---
 
-## 7. Key Design Decisions & Tradeoffs
+## 7. Key Design Decisions & Trade-offs
 
 | Decision | Options Considered | Choice | Rationale |
 | :--- | :--- | :--- | :--- |

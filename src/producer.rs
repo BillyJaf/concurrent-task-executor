@@ -10,7 +10,7 @@
 //! Callers obtain a `Producer` from an [`Executor`](crate::Executor) and clone
 //! it across any number of submitting threads. Each submission method
 //! (`submit`, `try_submit`, `submit_timeout`) calls `Task::new` to mint a linked
-//! `(Task, TaskHandle<R>)` pair, delegates enqueueing to `BoundedQueue` under
+//! `(Task, TaskHandle<R>)` pair, delegates enqueuing to `BoundedQueue` under
 //! the chosen backpressure strategy, and returns the `TaskHandle<R>` on success.
 //! Once the owning `Executor` initiates shutdown, any surviving `Producer`
 //! handles safely reject further submissions with `ShuttingDown`.

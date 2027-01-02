@@ -1,326 +1,243 @@
-# Concurrent Task Executor with a Bounded Queue / Backlog
+# Concurrent Task Executor
 
-A concurrent task executor with a bounded queue, made in Rust, that executes jobs asynchronously relative to the caller.   
-Users can create an instance of the `Executor` with a specified queue size and worker thread count. The `Executor` creates a pool of worker threads that contend for access to a FIFO ring-buffer queue to gain ownership of (and then run) any task (closure) that the user inputs to the `Executor`.
+A zero-dependency Rust concurrent task executor backed by a bounded FIFO queue and a fixed pool of OS worker threads, built strictly on the Rust standard library (`std`).
 
-### Please Note
+It decouples **multi-producer task submission** (`Producer`) from **single-owner lifecycle management** (`Executor`), returning typed [`TaskHandle<R>`](src/task.rs) completion handles with caller-chosen backpressure, full panic isolation, and RAII shutdown safety.
 
-Once users finish submitting tasks to the `Executor`, users must call either `Executor::complete_started_tasks_and_shutdown` to complete all tasks that are currently being run and then shutdown, or `Executor::complete_all_tasks_and_shutdown` to complete all tasks in the queue and then shutdown. If the user does not properly shutdown the `Executor`, then there is no guarantee that a started task will halt in a safe state. For example, if your submitted task involves writing to a file, then failure to correctly shutdown the `Executor` could result in file corruption.
+## Features
 
-## Example Usage
-### Code
+- **Zero external dependencies:** Implemented solely with `std::sync` (`Mutex`, `Condvar`, `mpsc::sync_channel`, `Arc`) and `std::thread`.
+- **Safe multi-producer concurrency:** Mint and `Clone` lightweight `Producer` handles freely across threads (`&self` submission) while keeping shutdown authority strictly on the single owning `Executor`.
+- **Caller-chosen backpressure:** Mix non-blocking (`try_submit`), blocking (`submit`), and deadline-bounded (`submit_timeout`) submissions over the same bounded FIFO queue.
+- **Typed outcomes & fire-and-forget:** Retrieve `Result<R, TaskError>` via single-consumption `TaskHandle::join(self)`, or drop the handle to run tasks fire-and-forget.
+- **Panic isolation & lock-poisoning protection:** Unwinding panics in user closures, panicking `Drop` implementations on detached return values or custom panic payloads, and panicking `Drop`s on cancelled/rejected tasks never terminate worker threads or poison the queue mutex.
+- **Explicit & RAII shutdown:** Choose between draining all queued work (`shutdown_drain`) or cancelling unstarted queued work immediately (`shutdown_now`), backed by configurable `Drop` behaviour (`ShutdownPolicy::Drain` by default, or `ShutdownPolicy::Now`).
+- **Silent by default:** No hardcoded stdout/stderr logging; lightweight read-only metrics (`worker_count`, `queue_len`, `queue_capacity`) are exposed directly.
+
+## Architecture
+
+The executor separates work into three entities coordinated by `Executor`:
+
+```text
+  +---------------+   submit / try_submit /   +---------------+   pop   +---------------+
+  |  Producer(s)  | ----- submit_timeout ---> | Bounded Queue | ------> |  Worker Pool  |
+  | (Caller Side) |                           |  FIFO + State |         |  (OS Threads) |
+  +---------------+                           +---------------+         +---------------+
+          ^                                                                     |
+          |               TaskHandle<R> (result / panic / cancel)               |
+          +---------------------------------------------------------------------+
+```
+
+- **`Executor`:** Creates the shared `BoundedQueue`, spawns and owns the worker threads, mints `Producer` handles, and exclusively owns shutdown (`!Clone`).
+- **`Producer`:** Lightweight `Clone`-able handle holding an `Arc<BoundedQueue>` for concurrent submission from any caller thread.
+- **`BoundedQueue`:** Fixed-capacity `VecDeque<Task>` paired with an explicit `LifecycleState` (`Running`, `Draining`, `Stopping`) inside a single `Mutex`, coordinated by two `Condvar`s (`not_empty` for workers and `not_full` for producers).
+- **Worker Threads:** Fixed OS thread pool that pulls tasks in FIFO order, releases the queue mutex before execution, isolates panics per task, and sends outcomes through a bounded `mpsc::sync_channel(1)`.
+
+For full architectural rationale and the v1 (`v0.1.0`) retrospective, see [`docs/v2-design.md`](docs/v2-design.md).
+
+## Usage Examples
+
+### Basic Submission & Drain Shutdown
+
 ```rust
-fn main() {
-  let num_workers: u8 = 5;
-  let queue_size: usize = 5;
-  let mut executor = Executor::new(num_workers, queue_size);
+use concurrent_task_executor::Executor;
 
-  let task = || {
-    println!("Hello, World!")
-  };
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let executor = Executor::new(4, 16)?;
+    let producer = executor.producer();
 
-  for _ in 0..5 {
-    executor.submit_task(task.clone()).unwrap();
-  }
+    let handles: Vec<_> = (0..8)
+        .map(|i| producer.submit(move || i * i))
+        .collect::<Result<_, _>>()?;
 
-  executor.complete_started_tasks_and_shutdown();
+    let results: Vec<_> = handles
+        .into_iter()
+        .map(|h| h.join())
+        .collect::<Result<_, _>>()?;
+
+    assert_eq!(results, vec![0, 1, 4, 9, 16, 25, 36, 49]);
+
+    // Execute any remaining queued tasks and join all worker threads.
+    executor.shutdown_drain();
+    Ok(())
 }
 ```
 
-### Output
-```
-[SYS] Created worker 1
-[SYS] Created worker 2
-[SYS] Created worker 3
-[SYS] Created worker 4
-[SYS] Created worker 5
-[SYS] Worker 1 beginning task 1
-Hello, World!
-[SYS] Worker 1 finished task 1
-[SYS] Worker 4 beginning task 2
-Hello, World!
-[SYS] Worker 4 finished task 2
-[SYS] Worker 3 beginning task 3
-[USER] Shutdown requested, allowing assigned tasks to complete
-Hello, World!
-[SYS] Worker 3 finished task 3
-[SYS] Worker 5 beginning task 4
-Hello, World!
-[SYS] Worker 5 finished task 4
-[SYS] Worker 2 beginning task 5
-Hello, World!
-[SYS] Worker 2 finished task 5
-[SYS] Shutdown started
-[SYS] Worker 4 has shutdown
-[SYS] Worker 1 has shutdown
-[SYS] Worker 3 has shutdown
-[SYS] Worker 5 has shutdown
-[SYS] Worker 2 has shutdown
-[SYS] Shutdown complete
-```
+### Multi-Producer Submission & Backpressure
 
-
-## API
-
-#### Construction
-
-Create a new `Executor` instance:
-
-```rust 
-new(num_workers: u8, max_queue_size: usize) -> Self;
-```
-
-### Tasks
-
-Retrieve the current number of tasks in the backlog:
-
-```rust 
-curr_queue_size(&self) -> usize;
-```
-
-Attempt to add a task to the backlog. Returns `Ok(())` on success, `QueueError::QueueFull` if the queue is full:
-
-```rust 
-submit_task<F, R>(&mut self, task: F) -> Result<(), QueueError> 
-        where F: FnOnce() -> R + Send + 'static;
-```
-
-### Shutdown
-
-Complete all tasks that are currently in the queue and then shutdown:
-
-```rust 
-complete_all_tasks_and_shutdown(self);
-```
-
-Complete any task that has already been assigned a worker (not necessarily all tasks in the queue) and shutdown:
-
-```rust 
-complete_started_tasks_and_shutdown(self);
-```
-
-## Modelling, Correctness,  Fairness
-
-
-### Threading Model
-
-- The `Executor` has a single **owner thread** and spawns several **worker threads** (the number of which is specified by the user).
-- The **owner thread** submits tasks to the backlog and has the ability to shut itself down, preventing further task completion.
-- The **worker threads** poll the backlog for tasks and complete them as they arrive. They do not possess any other  ability or implement any methods.
-
-### Invariants
-
-- Once an `Executor` has been created, it may only be interacted with through exposed methods (`Executor::submit_task`, `Executor::complete_all_tasks_and_shutdown`, ...); the user may **NOT** change any fields through non-exposed methods.
-- The `Queue` of jobs requires mutual exclusion for interaction - both the **owner thread** and any **worker thread** must hold the `Queue` `MutexGuard` to read from or write to the `Queue`.
-- Only the **owner thread** may signal the condition variable (`Condvar`) and it may not wait on this variable. Any **worker thread** may wait on this condition variable, but it must **NOT** signal it.
-
-Other invariants (such as ensuring mutual exclusion when accessing data guarded with a `Mutex` are ensured by the Rust Compiler and therefore do not need to be checked). Violating **ANY** of these invariants will result in **undefined behaviour**. Anyone that uses the `Executor` library in the intended way, with the exposed methods, should not violate any of these invariants.
-
-With this model and these invariants in mind, the design choices can be explained.   
-
-The `Executor` struct consists of the following:   
 ```rust
-struct Executor {
-  tasks_submitted: usize,
-  workers: Vec<JoinHandle<()>>,
-  guarded_queue: Arc<(Mutex<Queue>, Condvar)>,
+use std::thread;
+use std::time::Duration;
+use concurrent_task_executor::{Executor, SubmitTimeoutError, TrySubmitError};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let executor = Executor::new(2, 4)?;
+    let producer = executor.producer();
+
+    // Clone `Producer` across caller threads without sharing shutdown ownership.
+    let bg_producer = producer.clone();
+    let thread_handle = thread::spawn(move || {
+        bg_producer.submit(|| 10).unwrap().join().unwrap()
+    });
+
+    // Fail-fast submission when backpressure should shed load immediately.
+    match producer.try_submit(|| 20) {
+        Ok(handle) => assert_eq!(handle.join()?, 20),
+        Err(TrySubmitError::QueueFull) => { /* queue currently at capacity */ }
+        Err(TrySubmitError::ShuttingDown) => { /* executor is shutting down */ }
+    }
+
+    // Deadline-bounded submission for latency-sensitive callers.
+    match producer.submit_timeout(|| 30, Duration::from_millis(50)) {
+        Ok(handle) => assert_eq!(handle.join()?, 30),
+        Err(SubmitTimeoutError::TimedOut) => { /* deadline elapsed */ }
+        Err(SubmitTimeoutError::ShuttingDown) => { /* executor is shutting down */ }
+    }
+
+    assert_eq!(thread_handle.join().unwrap(), 10);
+    executor.shutdown_drain();
+    Ok(())
 }
 ```
 
-The `Queue` struct consists of the following:
+### Panic Isolation, Cancellation & Fire-and-Forget
+
 ```rust
-struct Queue {
-  max_queue_size: usize,
-  shutdown: bool,
-  empty_then_shutdown: bool,
-  queue: VecDeque<Task>,
+use concurrent_task_executor::{Executor, ShutdownPolicy, TaskError};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Configure RAII Drop behaviour if the executor is dropped without an explicit shutdown call.
+    let executor = Executor::new(2, 8)?.with_drop_policy(ShutdownPolicy::Now);
+    let producer = executor.producer();
+
+    // Panics inside tasks are isolated to their handle; worker threads remain healthy.
+    let panicked = producer.submit(|| -> usize { panic!("task failure") })?;
+    assert_eq!(panicked.join(), Err(TaskError::Panicked));
+
+    // Fire-and-forget: dropping the handle lets the task run and discards its output.
+    producer.submit(|| println!("running detached"))?;
+
+    // Healthy tasks continue executing normally afterwards.
+    let ok = producer.submit(|| 42)?;
+    assert_eq!(ok.join(), Ok(42));
+
+    // Explicit immediate shutdown cancels unstarted queued tasks (`TaskError::Cancelled`),
+    // allows in-flight tasks to finish, and joins all workers.
+    executor.shutdown_now();
+    Ok(())
 }
 ```
 
-And the `Task` struct consists of the following:
-```rust
-pub struct Task {
-  id: usize,
-  task: Box<dyn FnOnce() + Send + 'static>,
-}
+## Public API
+
+All public types are re-exported at the crate root (`concurrent_task_executor::*`).
+
+### `Executor`
+
+| Method | Description |
+| :--- | :--- |
+| `Executor::new(num_workers: usize, max_queue_size: usize) -> Result<Self, ConfigError>` | Spawns `num_workers` OS threads backed by a bounded queue of `max_queue_size` slots (rejects `0` for either). Defaults `Drop` policy to `ShutdownPolicy::Drain`. |
+| `with_drop_policy(self, policy: ShutdownPolicy) -> Self` | Builder-style configuration for the `Drop` shutdown policy (`#[must_use]`). |
+| `set_drop_policy(&mut self, policy: ShutdownPolicy)` | Updates the `Drop` shutdown policy in place. |
+| `producer(&self) -> Producer` | Mints a `Clone`-able `Producer` handle (`#[must_use]`). |
+| `worker_count(&self) -> usize` | Returns the number of worker threads owned by this executor. |
+| `queue_len(&self) -> usize` | Returns a point-in-time snapshot of queued tasks. |
+| `queue_capacity(&self) -> usize` | Returns the fixed maximum queue capacity. |
+| `shutdown_drain(self)` | Rejects new submissions, executes all queued tasks to completion, and joins all workers. |
+| `shutdown_now(self)` | Rejects new submissions, cancels all unstarted queued tasks (`TaskError::Cancelled`), lets in-flight tasks finish, and joins all workers. |
+
+Dropping an `Executor` without calling `shutdown_drain` or `shutdown_now` automatically runs its configured `ShutdownPolicy` (`Drain` by default, or `Now`).
+
+### `Producer` (`Clone`)
+
+| Method | Description |
+| :--- | :--- |
+| `submit<F, R>(&self, f: F) -> Result<TaskHandle<R>, SubmitError>` | Blocks while the queue is full until capacity opens or shutdown begins. |
+| `try_submit<F, R>(&self, f: F) -> Result<TaskHandle<R>, TrySubmitError>` | Enqueues immediately or returns `Err(TrySubmitError::QueueFull)` / `ShuttingDown` without blocking. |
+| `submit_timeout<F, R>(&self, f: F, timeout: Duration) -> Result<TaskHandle<R>, SubmitTimeoutError>` | Blocks until capacity opens, `timeout` elapses (`TimedOut`), or shutdown begins (`ShuttingDown`). |
+| `queue_len(&self) -> usize` | Returns a point-in-time snapshot of queued tasks. |
+| `queue_capacity(&self) -> usize` | Returns the fixed maximum queue capacity. |
+
+All submission methods require `F: FnOnce() -> R + Send + 'static` and `R: Send + 'static`.
+
+### `TaskHandle<R>`
+
+| Method | Description |
+| :--- | :--- |
+| `join(self) -> Result<R, TaskError>` | Blocks until the task completes and returns `Ok(R)`, `Err(TaskError::Panicked)`, or `Err(TaskError::Cancelled)`. Consumes `self` by value to enforce single retrieval. |
+
+### `ShutdownPolicy` & Error Types
+
+All error enums derive `Debug, Clone, Copy, PartialEq, Eq` and implement `std::fmt::Display` and `std::error::Error`. Each submission method has its own error enum so callers never match on impossible variants:
+
+- **`ShutdownPolicy`:** `Drain` *(default)*, `Now`
+- **`ConfigError`:** `ZeroWorkers`, `ZeroQueueCapacity`
+- **`SubmitError`:** `ShuttingDown`
+- **`TrySubmitError`:** `QueueFull`, `ShuttingDown`
+- **`SubmitTimeoutError`:** `TimedOut`, `ShuttingDown`
+- **`TaskError`:** `Panicked`, `Cancelled`
+
+## Concurrency Model, Correctness & Invariants
+
+### Lifecycle State Machine & Preventing Lost Wakeups
+
+Inside `BoundedQueue`, a single `Mutex<Queue>` guards both the FIFO `VecDeque<Task>` buffer and a 3-variant `LifecycleState` enum:
+
+- **`Running`:** Accepts submissions; idle workers wait on `not_empty`; blocked producers wait on `not_full`.
+- **`Draining`:** Rejects new submissions (`ShuttingDown`); broadcasts to both `not_empty` and `not_full`; workers continue popping until the queue is empty, then exit.
+- **`Stopping`:** Rejects new submissions (`ShuttingDown`); extracts all unstarted queued tasks via `std::mem::take` under the lock, broadcasts to both `not_empty` and `not_full`, cancels extracted tasks outside the lock, and signals workers to exit after any in-flight task completes.
+
+Guarding `LifecycleState` inside the same `Mutex` as the task buffer makes every predicate check and state transition atomic with respect to `Condvar::wait`. If shutdown state were stored outside the mutex, a worker could observe `Running` on an empty queue and be pre-empted right before entering `not_empty.wait`, missing the shutdown `notify_all()` and deadlocking permanently.
+
+Additional synchronisation invariants:
+
+- **Spurious wakeup safety:** Every `Condvar` wait (`not_empty.wait`, `not_full.wait`, `not_full.wait_timeout`) runs inside a `loop` that re-evaluates queue bounds and `LifecycleState`.
+- **Drift-free timeouts:** `submit_timeout` computes a single absolute `Instant` deadline up front (falling back to an unbounded wait on `Instant` overflow) and recomputes remaining time on every wakeup.
+- **Targeted signalling outside the lock:** Mutex guards are released before calling `notify_one()` / `notify_all()`, reducing lock contention; enqueues wake one worker (`not_empty.notify_one()`), dequeues wake one producer (`not_full.notify_one()`), and shutdown transitions broadcast to both sides.
+- **Zero lock time during user code:** Workers pop a `Task`, release the `MutexGuard`, and execute the closure outside any shared lock for true multi-core parallelism.
+
+### Panic Isolation & Mutex-Poisoning Safety
+
+- **Task execution boundary:** `Task::new` executes the user closure inside `std::panic::catch_unwind(AssertUnwindSafe(...))`. Any panic payload is dropped inside panic isolation *before* sending `Err(TaskError::Panicked)` so even a custom panic payload whose `Drop` panics (or recursively panics) cannot kill the worker or misreport `TaskError::Cancelled`.
+- **Detached return values:** Sending the outcome and dropping both the `SyncSender` and any rejected `SendError(Ok(value))` are isolated so a panicking `R::drop` on a fire-and-forget task never terminates a worker thread.
+- **Cancelled & rejected tasks:** Tasks rejected on full/shutting-down queues or extracted during `shutdown_now` are always dropped *after* releasing the `Queue` mutex using `Task::safe_drop`, preventing user `Drop` panics from poisoning the shared mutex.
+- **Partial startup cleanup:** `Executor::new` constructs `Self` before spawning worker threads; if `thread::spawn` panics midway, `Drop` shuts down and joins every already-spawned worker rather than leaking parked threads.
+
+### Caveats
+
+- **Nested blocking `submit` deadlock:** Calling blocking `Producer::submit` from inside a task running on the same executor's worker pool can deadlock if the queue is full and all workers wait on themselves to drain it. Use `try_submit` or `submit_timeout` for nested submissions.
+- **Re-entrant shutdown:** Because `Executor` is `Send`, it can be moved into one of its own tasks. To avoid a self-join deadlock, teardown joins all *other* workers and detaches the currently executing worker's `JoinHandle` (which exits once the task returns). Shut down from an external thread when callers require every worker and queued task to have finished before shutdown returns.
+- **Unwind scope:** Panic isolation relies on `std::panic::catch_unwind` (`panic = "unwind"`); `panic = "abort"` and stack overflows cannot be caught in-process.
+
+## Testing & Verification
+
+Requires **Rust 1.88+** (`edition = "2024"`).
+
+```bash
+# Run unit tests, integration tests, and doc-tests
+cargo test
+
+# Lint all targets
+cargo clippy --all-targets -- -D warnings
+
+# Verify formatting
+cargo fmt --check
+
+# Build API documentation
+cargo doc --no-deps --open
 ```
 
-In the `Executor` struct, the only field that requires mutual exclusion is the `Queue`. A tuple that contains this guarded `Queue` and a condition variable `CondVar` is atomically reference counted in an `Arc`, allowing for references to the same tuple to be held across mutliple threads. This design decision is trivial - multiple threads want write access to the `Queue` for adding / removing tasks and hence, if there was no mutual exclusion, dirty reads would occur. The `Queue` struct holds four fields: `max_queue_size`, `queue`, `shutdown` and `empty_then_shutdown`. The actual queue of tasks is implemented with `std::collections::VecDeque`. Since the `Executor` has a bounded-backlog of tasks, using a ring-buffer structure with the known capacity (`max_queue_size`) is trivial as it provides `O(1)` push to the tail and pop from the head. The representation of a `Task` contains a heap-allocated `id` along with a data-pointer and vtable-pointer (precisely what is required to call the passed closure).   
+The test suite verifies the executor deterministically with `Barrier`s, channels, and atomics across:
 
-Most of these decisions are self explanatory. What is not, is why the two fields `shutdown` and `empty_then_shutdown` are included in the `Queue` struct and therefore guaranteed thread mutual exclusion. Interestingly, if these fields are not guarded, deadlock can occur. To see how, we may first inspect the `Executor::complete_started_tasks_and_shutdown` method:
+- **Unit tests (`src/`):** `Display` / `std::error::Error` implementations, `Task` execution/panic/drop isolation (including recursive panicking `Drop`s), and `BoundedQueue` FIFO/lifecycle invariants.
+- **Integration tests (`tests/`):**
+  - [`tests/execution.rs`](tests/execution.rs): configuration validation, inspection metrics, FIFO ordering, heterogeneous return types, true barrier-verified parallelism, multi-producer concurrency, and fire-and-forget execution.
+  - [`tests/backpressure.rs`](tests/backpressure.rs): `try_submit` rejection & recovery, blocking `submit`, and `submit_timeout` timeout/zero-duration/unblock paths.
+  - [`tests/shutdown.rs`](tests/shutdown.rs): idle/drain/immediate shutdown, blocked-producer unblocking, post-shutdown rejection, RAII `Drop` policies (including panic unwind), and re-entrant shutdown/drop inside workers.
+  - [`tests/resilience.rs`](tests/resilience.rs): zero pool shrinkage under panicking tasks, panicking `Drop`s on detached return values, panic payloads, cancelled tasks, and rejected submissions, plus high-contention mixed-mode stress testing.
+- **Doc-tests:** Runnable examples on crate root, `Executor`, `Producer`, and `TaskHandle`.
 
-```rust
-pub fn complete_started_tasks_and_shutdown(self) {
-  println!("[USER] Shutdown requested, allowing assigned tasks to complete");
-  {
-    let (lock, cond) = &*self.guarded_queue;
-    let mut queue = lock.lock().unwrap();
-    println!("[SYS] Shutdown started");
-    queue.set_shutdown();
-    cond.notify_all();
-  }
-  for worker in self.workers {
-    worker.join().unwrap();
-  }
-  println!("[SYS] Shutdown complete");
-}
-```
-This method contends for the `MutexGuard` that protects the `Queue`. Upon acquiring the `MutexGuard`, set the `shutdown` `bool` in the `Queue` to true, notify all **worker thread**s that are waiting on `CondVar`, drop the `MutexGuard` and then join all of the **worker threads** (the **owner thread** blocks and waits for the workers to complete). Now we may look at the loop that is run by each of the **worker thread**s:
+## History & Design Doc
 
-```rust
-'find_task: loop {
-    let task = {
-        let (lock, cond): &(Mutex<Queue>, Condvar) = &*guarded_queue_clone;
-        let mut queue: MutexGuard<'_, Queue> = lock.lock().unwrap();
-
-        if queue.shutdown() {
-            break;
-        }
-
-        while queue.curr_queue_size() == 0 {
-
-            if queue.empty_then_shutdown() {
-                break 'find_task;
-            }
-
-            queue = cond.wait(queue).unwrap();
-
-            if queue.shutdown() {
-                break 'find_task;
-            }
-        }
-
-        let task: Task = queue.try_retrieve().unwrap();
-        println!("[SYS] Worker {} beginning task {}", worker_id, task.id());
-        task
-    };
-
-    let task_id: usize = task.id();
-    task.run();
-    println!("[SYS] Worker {} finished task {}", worker_id, task_id);
-};
-println!("[SYS] Worker {} has shutdown", worker_id);
-```
-
-Lets consider the case where the **owner thread** has just executed most of `Executor::complete_started_tasks_and_shutdown` and is about to drop the `MutexGuard` - no **worker thread** has the `MutexGuard`. We may split this into two cases:
-1. The **worker thread** is blocking while attempting to acquire the `MutexGuard`, or the **worker thread** is currently running a task (and will then try to contend for the `MutexGuard` after completing). In this case, upon acquiring the `MutexGuard`, the **owner thread** has already set `shutdown` to true - the **worker thread** will evalaute `queue.shutdown()` to `true` and `break` without running another task.
-2. The **worker thread** was waiting on `CondVar` while the **owner thread** was executing `Executor::complete_started_tasks_and_shutdown`. In this case, the **worker thread** will be notified and competes for the `MutexGuard` to continue. Upon acquiring, the **worker thread** will evalaute `queue.shutdown()` to `true` and `break` without running another task.
-
-In both cases, we see that no further tasks are assigned to **worker thread**s - only tasks that have already been assigned are completed. Hence, the system is correct when the `shutdown` `bool` is guarded. Now, lets look at what would happen if we do not guard this variable. Consider the following updated structs:
-
-The `Executor` struct consists of the following:   
-```rust
-struct Executor {
-  tasks_submitted: usize,
-  workers: Vec<JoinHandle<()>>,
-  guarded_queue: Arc<(Mutex<Queue>, Condvar)>,
-  shutdown: bool,
-}
-```
-
-With method:
-
-```rust
-pub fn complete_started_tasks_and_shutdown(self) {
-  println!("[USER] Shutdown requested, allowing assigned tasks to complete");
-  {
-    let (_, cond) = &*self.guarded_queue;
-    println!("[SYS] Shutdown started");
-    queue.set_shutdown();
-    cond.notify_all();
-  }
-  for worker in self.workers {
-    worker.join().unwrap();
-  }
-  println!("[SYS] Shutdown complete");
-}
-```
-
-And the `Queue` struct consists of the following:
-```rust
-struct Queue {
-  max_queue_size: usize,
-  empty_then_shutdown: bool,
-  queue: VecDeque<Task>,
-}
-```
-
-Consider the updated the critical region of each **worker thread**:
-
-```rust
-let task = {
-        let (lock, cond): &(Mutex<Queue>, Condvar) = &*guarded_queue_clone;
-        let mut queue: MutexGuard<'_, Queue> = lock.lock().unwrap();
-
-        if shutdown {
-            break;
-        }
-
-        while queue.curr_queue_size() == 0 {
-
-            if queue.empty_then_shutdown() {
-                break 'find_task;
-            }
-
-            queue = cond.wait(queue).unwrap();
-
-            if shutdown {
-                break 'find_task;
-            }
-        }
-
-        let task: Task = queue.try_retrieve().unwrap();
-        println!("[SYS] Worker {} beginning task {}", worker_id, task.id());
-        task
-    };
-```
-By no longer requiring the **owner thread** to hold the `MutexGuard` to set the `shutdown` `bool`, it is possible for **worker thread**s to be executing this region of code while the **owner thread** is calling `Executor::complete_started_tasks_and_shutdown` which can result in a lost signal and a deadlock. To illustrate this, consider the following trace:
-
-The worker thread begins its loop, acquiring the lock and checking if the `Executor` has been shutdown - in this case it hasn't.   
-**worker thread**:
-```rust
-let (lock, cond): &(Mutex<Queue>, Condvar) = &*guarded_queue_clone;
-let mut queue: MutexGuard<'_, Queue> = lock.lock().unwrap();
-
-if shutdown {
-    break;
-}
-```
-
-Before continuing, the **worker thread** is preempted by the OS scheduler in favour of the **owner thread**. The **owner thread** calls `Executor::complete_started_tasks_and_shutdown` which runs the following.   
-**owner thread**:
-```rust
-println!("[USER] Shutdown requested, allowing assigned tasks to complete");
-{
-  let (_, cond) = &*self.guarded_queue;
-  println!("[SYS] Shutdown started");
-  queue.set_shutdown();
-  cond.notify_all();
-}
-for worker in self.workers {
-  worker.join().unwrap();
-}
-```
-
-The owner thread has now signalled to any **worker thread** waiting on the `CondVar` to wake up and contend for the `MutexGuard` - since our **worker thread** was not waiting, this does not affect it. The **owner thread** is now waiting for all **worker thread**s to finish and is blocking until this occurs. The OS scheduler begins to run our **worker thread** again.   
-**worker thread**:
-```rust
-while queue.curr_queue_size() == 0 {
-  if queue.empty_then_shutdown() {
-    break 'find_task;
-  }
-
-  queue = cond.wait(queue).unwrap();
-
-  if shutdown {
-    break 'find_task;
-  }
-}
-```
-
-Assume that there are no tasks in the `Queue`. The **worker thread** checks if `queue.empty_then_shutdown()` has been set (which it hasn't) and then waits on the condition variable. Recall one of our invariants:
-- *Only the **owner thread** may signal the condition variable (`CondVar`) and it may not wait on this variable. Any **worker thread** may wait on this condition variable, but it must **NOT** signal it.*   
-
-Our **owner thread** has signalled the condition variable and is blocking until all **worker thread**s complete. However, this signal was lost and our **worker thread** is now waiting on a condition variable that will never be signalled (as the **owner thread** is blocking) which results in a deadlock as both threads require action from the other to continue. Hence, we must guard the `shutdown` `bool` behind the `Queue` `Mutex` and, with near identical logic, we must also guard the `empty_then_shutdown` `bool` behind this `Mutex` to prevent deadlock.
-
-
+- **v2 (`v0.2.0`):** Full redesign and rewrite — see [`docs/v2-design.md`](docs/v2-design.md).
+- **v1 (`v0.1.0`):** Frozen initial single-producer proof of concept — [`v0.1.0` release](https://github.com/BillyJaf/concurrent-task-executor/releases/tag/v0.1.0).

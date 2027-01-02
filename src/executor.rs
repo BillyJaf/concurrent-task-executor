@@ -124,7 +124,7 @@ impl Executor {
         for _ in 0..num_workers {
             let thread_bounded_queue = executor.bounded_queue.clone();
             executor.worker_handles.push(thread::spawn(move || {
-                Self::worker_loop(thread_bounded_queue)
+                Self::worker_loop(&thread_bounded_queue);
             }));
         }
 
@@ -132,7 +132,7 @@ impl Executor {
     }
 
     /// Main execution loop run by each worker thread until shutdown.
-    fn worker_loop(bounded_queue: Arc<BoundedQueue>) {
+    fn worker_loop(bounded_queue: &BoundedQueue) {
         // Pull and execute tasks outside the queue lock until shutdown signals
         // exit by returning `None`.
         while let Some(task) = bounded_queue.withdraw_task() {
