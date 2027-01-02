@@ -83,7 +83,17 @@ impl Task {
         (self.job)();
     }
 
+    /// Drops the `Task` while isolating any panic raised by its captured state's
+    /// `Drop` implementation.
+    ///
+    /// Called on queue rejection and immediate-shutdown cancellation paths (after
+    /// releasing the queue mutex) so a panicking user `Drop` cannot unwind into
+    /// queue teardown or abort remaining cancellations. Dropping the inner boxed
+    /// closure also drops the channel's sender, resolving the paired
+    /// [`TaskHandle::join`] with [`TaskError::Cancelled`].
     pub(crate) fn safe_drop(self) {
+        // Isolate panics during drop because arbitrary user captures inside
+        // `self.job` are not constrained against panicking in `Drop`.
         let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             drop(self);
         }));
@@ -124,5 +134,50 @@ impl<R> TaskHandle<R> {
 impl<R> fmt::Debug for TaskHandle<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TaskHandle").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Verifies that running a `Task` delivers `Ok(value)` to its paired
+    // `TaskHandle::join`.
+    #[test]
+    #[ignore = "not yet implemented"]
+    fn run_delivers_ok_outcome_to_handle() {
+        todo!()
+    }
+
+    // Verifies that a panicking closure inside `Task::run` is caught rather
+    // than unwinding out of `run`, and delivers `Err(TaskError::Panicked)` to
+    // the paired `TaskHandle`.
+    #[test]
+    #[ignore = "not yet implemented"]
+    fn run_catches_panic_and_delivers_panicked_error() {
+        todo!()
+    }
+
+    // Verifies that dropping `TaskHandle` before calling `Task::run` allows the
+    // task to execute cleanly and silently ignores the closed-channel send error.
+    #[test]
+    #[ignore = "not yet implemented"]
+    fn run_with_dropped_handle_ignores_send_error() {
+        todo!()
+    }
+
+    // Verifies that dropping an unrun `Task` closes the channel sender so
+    // `TaskHandle::join` returns `Err(TaskError::Cancelled)`.
+    #[test]
+    #[ignore = "not yet implemented"]
+    fn dropping_unrun_task_resolves_handle_with_cancelled() {
+        todo!()
+    }
+
+    // Verifies that `Task::safe_drop` swallows a panic raised by a captured
+    // value's `Drop` implementation without unwinding and still resolves the
+    // paired `TaskHandle` with `Err(TaskError::Cancelled)`.
+    #[test]
+    #[ignore = "not yet implemented"]
+    fn safe_drop_swallows_panicking_capture_drop_and_cancels_handle() {
+        todo!()
     }
 }
