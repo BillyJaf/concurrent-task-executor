@@ -39,6 +39,28 @@ use crate::task::{Task, TaskHandle};
 /// - A `Producer` may outlive or remain held after its owning `Executor` begins
 ///   shutting down; subsequent submissions immediately return the corresponding
 ///   `ShuttingDown` error variant.
+///
+/// # Examples
+/// ```
+/// use std::thread;
+/// use std::time::Duration;
+/// use concurrent_task_executor::Executor;
+///
+/// let executor = Executor::new(2, 8)?;
+/// let producer = executor.producer();
+///
+/// let worker_producer = producer.clone();
+/// let thread_handle = thread::spawn(move || {
+///     worker_producer.submit(|| 10).unwrap().join().unwrap()
+/// });
+///
+/// let h1 = producer.try_submit(|| 20)?;
+/// let h2 = producer.submit_timeout(|| 30, Duration::from_millis(100))?;
+///
+/// assert_eq!(thread_handle.join().unwrap() + h1.join()? + h2.join()?, 60);
+/// executor.shutdown_drain();
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Clone)]
 pub struct Producer {
     bounded_queue: Arc<BoundedQueue>,

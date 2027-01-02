@@ -1,6 +1,7 @@
 //! Integration tests for panic isolation, panicking-`Drop` safety on rejected
 //! or cancelled tasks, and high-contention stress verification.
 
+use std::panic;
 use std::sync::{
     Arc, Barrier,
     atomic::{AtomicUsize, Ordering},
@@ -17,6 +18,15 @@ struct PanickingDrop;
 
 impl Drop for PanickingDrop {
     fn drop(&mut self) {
+        panic!("intentional panic during Drop");
+    }
+}
+
+struct CountedPanickingDrop(Arc<AtomicUsize>);
+
+impl Drop for CountedPanickingDrop {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
         panic!("intentional panic during Drop");
     }
 }
@@ -51,6 +61,113 @@ fn panicking_tasks_do_not_shrink_worker_pool() {
     }
 
     // Prove all `num_workers` threads are still alive using an `N`-party barrier.
+    let mut healthy_handles = Vec::with_capacity(num_workers);
+    for i in 0..num_workers {
+        let barrier = Arc::clone(&barrier);
+        healthy_handles.push(
+            producer
+                .submit(move || {
+                    barrier.wait();
+                    i
+                })
+                .unwrap(),
+        );
+    }
+
+    for (expected, handle) in healthy_handles.into_iter().enumerate() {
+        assert_eq!(handle.join(), Ok(expected));
+    }
+
+    executor.shutdown_drain();
+}
+
+// Verifies that returning a value whose `Drop` panics from a detached
+// (fire-and-forget) task does not terminate worker threads or shrink pool
+// capacity.
+#[test]
+fn panicking_drop_of_detached_return_value_does_not_shrink_worker_pool() {
+    let num_workers = 4;
+    let capacity = num_workers;
+    let executor = Executor::new(num_workers, capacity).unwrap();
+    let producer = executor.producer();
+    let gate = Arc::new(Barrier::new(num_workers + 1));
+    let drops = Arc::new(AtomicUsize::new(0));
+
+    // Hold all `num_workers` tasks at the gate, drop every `TaskHandle` first
+    // so the channels are guaranteed closed, then release the workers so each
+    // drops `SendError(Ok(CountedPanickingDrop))` on its worker thread.
+    let mut detached_handles = Vec::with_capacity(num_workers);
+    for _ in 0..num_workers {
+        let gate = Arc::clone(&gate);
+        let drops = Arc::clone(&drops);
+        detached_handles.push(
+            producer
+                .submit(move || {
+                    gate.wait();
+                    CountedPanickingDrop(drops)
+                })
+                .unwrap(),
+        );
+    }
+
+    drop(detached_handles);
+    gate.wait();
+
+    // Prove every worker survived and completed the panicking drop before
+    // taking new work by synchronising all `num_workers` threads on a barrier.
+    let barrier = Arc::new(Barrier::new(num_workers));
+    let mut healthy_handles = Vec::with_capacity(num_workers);
+    for i in 0..num_workers {
+        let barrier = Arc::clone(&barrier);
+        healthy_handles.push(
+            producer
+                .submit(move || {
+                    barrier.wait();
+                    i
+                })
+                .unwrap(),
+        );
+    }
+
+    for (expected, handle) in healthy_handles.into_iter().enumerate() {
+        assert_eq!(handle.join(), Ok(expected));
+    }
+    assert_eq!(drops.load(Ordering::Acquire), num_workers);
+
+    executor.shutdown_drain();
+}
+
+// Verifies that tasks panicking via `panic_any` with a payload whose `Drop`
+// panics still report `Err(TaskError::Panicked)` (never `TaskError::Cancelled`),
+// complete payload teardown before `join()` returns, and leave all workers
+// alive.
+#[test]
+fn panicking_drop_of_panic_payload_reports_panicked_and_keeps_workers_alive() {
+    let num_workers = 4;
+    let panic_task_count = num_workers * 2;
+    let executor = Executor::new(num_workers, panic_task_count).unwrap();
+    let producer = executor.producer();
+    let drops = Arc::new(AtomicUsize::new(0));
+
+    let mut panic_handles = Vec::with_capacity(panic_task_count);
+    for _ in 0..panic_task_count {
+        let drops = Arc::clone(&drops);
+        panic_handles.push(
+            producer
+                .submit(move || -> usize {
+                    panic::panic_any(CountedPanickingDrop(drops));
+                })
+                .unwrap(),
+        );
+    }
+
+    for handle in panic_handles {
+        assert_eq!(handle.join(), Err(TaskError::Panicked));
+    }
+    assert_eq!(drops.load(Ordering::Acquire), panic_task_count);
+
+    // Prove all `num_workers` threads are still alive using an `N`-party barrier.
+    let barrier = Arc::new(Barrier::new(num_workers));
     let mut healthy_handles = Vec::with_capacity(num_workers);
     for i in 0..num_workers {
         let barrier = Arc::clone(&barrier);

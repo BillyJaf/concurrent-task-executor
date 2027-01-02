@@ -16,10 +16,33 @@
 //! `Err(TaskError::Cancelled)`.
 
 use std::fmt;
+use std::mem;
 use std::panic;
 use std::sync::mpsc;
 
 use crate::error::TaskError;
+
+/// Executes `f`, swallowing any unwinding panic — including a secondary panic
+/// raised while dropping the resulting panic payload.
+fn run_isolated<F: FnOnce()>(f: F) {
+    if let Err(payload) = panic::catch_unwind(panic::AssertUnwindSafe(f))
+        && let Err(nested) = panic::catch_unwind(panic::AssertUnwindSafe(move || {
+            drop(payload);
+        }))
+    {
+        // Even dropping the panic payload panicked (e.g. a custom payload whose
+        // `Drop` panics with another panicking-`Drop` type or reproduces itself).
+        // Leak the nested payload rather than letting a panic escape or looping
+        // indefinitely.
+        mem::forget(nested);
+    }
+}
+
+/// Drops `value` while isolating any panic raised by its `Drop` implementation
+/// (or by dropping a custom panic payload it emits).
+fn drop_isolated<T>(value: T) {
+    run_isolated(move || drop(value));
+}
 
 /// A unit of work submitted to the queue for execution by a worker.
 ///
@@ -64,12 +87,27 @@ impl Task {
             // Isolate panics inside `catch_unwind` so a panicking task never terminates
             // its worker thread. `AssertUnwindSafe` is required because arbitrary user
             // closures `F` are not constrained to implement `UnwindSafe`.
-            let outcome =
-                panic::catch_unwind(panic::AssertUnwindSafe(f)).map_err(|_| TaskError::Panicked);
+            let outcome = match panic::catch_unwind(panic::AssertUnwindSafe(f)) {
+                Ok(value) => Ok(value),
+                Err(payload) => {
+                    // Drop the panic payload inside panic isolation before sending
+                    // `Err(TaskError::Panicked)` so a panicking custom payload `Drop`
+                    // cannot kill the worker, skip sending (misreporting `Cancelled`),
+                    // or outlive `TaskHandle::join`.
+                    drop_isolated(payload);
+                    Err(TaskError::Panicked)
+                }
+            };
 
-            // `send` only fails if the `TaskHandle` was dropped (fire-and-forget),
-            // in which case no caller is waiting for the outcome.
-            let _ = sender.send(outcome);
+            // `send` only fails if the `TaskHandle` was dropped (fire-and-forget).
+            // Isolate both `sender`'s drop (in case the receiver dropped concurrently)
+            // and any rejected `SendError(Ok(value))` so a panicking `R::drop` can
+            // never unwind out of the worker thread.
+            run_isolated(move || {
+                let send_result = sender.send(outcome);
+                drop(sender);
+                drop(send_result);
+            });
         });
         (Self { job }, TaskHandle { receiver })
     }
@@ -77,8 +115,9 @@ impl Task {
     /// Runs the `Task` and delivers its outcome to the paired `TaskHandle`.
     ///
     /// Takes `self` by value so a `Task` can only be executed once. Any unwinding
-    /// panic inside the user closure is caught and isolated rather than escaping
-    /// to the worker thread.
+    /// panic inside the user closure, a custom panic payload's `Drop`, or a
+    /// discarded return value's `Drop` is caught and isolated rather than
+    /// escaping to the worker thread.
     pub(crate) fn run(self) {
         (self.job)();
     }
@@ -94,15 +133,13 @@ impl Task {
     pub(crate) fn safe_drop(self) {
         // Isolate panics during drop because arbitrary user captures inside
         // `self.job` are not constrained against panicking in `Drop`.
-        let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            drop(self);
-        }));
+        drop_isolated(self);
     }
 }
 
 /// A handle to a submitted task's eventual outcome.
 ///
-/// Returned by task submission methods on `Executor` and `Producer`.
+/// Returned by task submission methods on [`Producer`](crate::Producer).
 ///
 /// # Lifecycle
 /// - Call [`TaskHandle::join`] to block the current thread until the task
@@ -110,6 +147,26 @@ impl Task {
 /// - Dropping a `TaskHandle<R>` without calling `join` detaches the caller
 ///   (fire-and-forget): the task still runs normally, and its output is
 ///   silently discarded when finished.
+///
+/// # Examples
+/// ```
+/// use concurrent_task_executor::{Executor, TaskError};
+///
+/// let executor = Executor::new(2, 4)?;
+/// let producer = executor.producer();
+///
+/// let ok_handle = producer.submit(|| 6 * 7)?;
+/// assert_eq!(ok_handle.join(), Ok(42));
+///
+/// let panic_handle = producer.submit(|| -> usize { panic!("boom") })?;
+/// assert_eq!(panic_handle.join(), Err(TaskError::Panicked));
+///
+/// // Dropping a handle without calling `join` runs the task fire-and-forget.
+/// producer.submit(|| 1 + 1)?;
+///
+/// executor.shutdown_drain();
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub struct TaskHandle<R> {
     receiver: mpsc::Receiver<Result<R, TaskError>>,
 }
@@ -151,6 +208,14 @@ mod tests {
     impl Drop for PanickingDrop {
         fn drop(&mut self) {
             panic!("intentional panic during Drop");
+        }
+    }
+
+    struct RecursivePanickingDrop;
+
+    impl Drop for RecursivePanickingDrop {
+        fn drop(&mut self) {
+            panic::panic_any(RecursivePanickingDrop);
         }
     }
 
@@ -226,5 +291,51 @@ mod tests {
 
         task.safe_drop();
         assert_eq!(handle.join(), Err(TaskError::Cancelled));
+    }
+
+    // Verifies that dropping `TaskHandle` before `Task::run` isolates a panic
+    // from dropping the rejected `SendError(Ok(value))` rather than unwinding
+    // out of `run`.
+    #[test]
+    fn run_with_dropped_handle_isolates_panicking_return_value_drop() {
+        let (task, handle) = Task::new(|| PanickingDrop);
+
+        drop(handle);
+        task.run();
+    }
+
+    // Verifies that panicking with a custom payload whose `Drop` also panics
+    // does not unwind out of `Task::run` and still delivers
+    // `Err(TaskError::Panicked)` rather than `Err(TaskError::Cancelled)`.
+    #[test]
+    fn run_isolates_panicking_panic_payload_drop_and_delivers_panicked_error() {
+        let (task, handle) = Task::new(|| -> usize {
+            panic::panic_any(PanickingDrop);
+        });
+
+        task.run();
+        assert_eq!(handle.join(), Err(TaskError::Panicked));
+    }
+
+    // Verifies that a self-reproducing panicking `Drop` (a `Drop` that panics
+    // with another panicking-`Drop` payload) is isolated without unwinding or
+    // looping indefinitely across detached return values, panic payloads, and
+    // `Task::safe_drop`.
+    #[test]
+    fn isolates_recursively_panicking_drop_across_all_paths() {
+        let (detached_task, detached_handle) = Task::new(|| RecursivePanickingDrop);
+        drop(detached_handle);
+        detached_task.run();
+
+        let (panic_task, panic_handle) = Task::new(|| -> usize {
+            panic::panic_any(RecursivePanickingDrop);
+        });
+        panic_task.run();
+        assert_eq!(panic_handle.join(), Err(TaskError::Panicked));
+
+        let guard = RecursivePanickingDrop;
+        let (cancelled_task, cancelled_handle) = Task::new(move || drop(guard));
+        cancelled_task.safe_drop();
+        assert_eq!(cancelled_handle.join(), Err(TaskError::Cancelled));
     }
 }

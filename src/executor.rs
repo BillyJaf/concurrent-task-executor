@@ -57,6 +57,36 @@ pub enum ShutdownPolicy {
 ///   return or stack unwinding), `Drop` automatically runs the configured
 ///   [`ShutdownPolicy`] (defaulting to [`ShutdownPolicy::Drain`]) and joins all
 ///   worker threads.
+///
+/// # Re-entrant Shutdown
+/// Because `Executor` is `Send`, it can be moved into a task running on one of
+/// its own worker threads and shut down or dropped there. To avoid a self-join
+/// deadlock, teardown skips joining the currently executing worker thread and
+/// detaches its `JoinHandle` instead (while still joining all other workers).
+/// Once the current task returns, that worker thread exits automatically after
+/// observing shutdown (or after draining any remaining queued tasks on a
+/// single-worker pool under [`ShutdownPolicy::Drain`]).
+///
+/// Because the current worker cannot wait for itself to exit, re-entrant
+/// shutdown returns before that final worker thread terminates—and, on a
+/// single-worker pool with [`ShutdownPolicy::Drain`], before remaining queued
+/// tasks have run. Prefer shutting down from an external thread when callers
+/// require every worker thread and queued task to have finished before shutdown
+/// returns.
+///
+/// # Examples
+/// ```
+/// use concurrent_task_executor::{Executor, ShutdownPolicy};
+///
+/// let executor = Executor::new(2, 4)?.with_drop_policy(ShutdownPolicy::Drain);
+/// let producer = executor.producer();
+///
+/// let handle = producer.submit(|| "ready")?;
+/// assert_eq!(handle.join(), Ok("ready"));
+///
+/// executor.shutdown_drain();
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub struct Executor {
     drop_policy: ShutdownPolicy,
     worker_handles: Vec<JoinHandle<()>>,
@@ -67,7 +97,9 @@ impl Executor {
     /// Creates a new `Executor` with `num_workers` OS worker threads and a
     /// bounded queue capable of holding `max_queue_size` tasks.
     ///
-    /// The default `Drop` shutdown policy is [`ShutdownPolicy::Drain`].
+    /// The default `Drop` shutdown policy is [`ShutdownPolicy::Drain`]. If
+    /// spawning a worker thread panics midway through pool creation, any
+    /// already-spawned workers are shut down and joined before unwinding.
     ///
     /// # Errors
     /// - [`ConfigError::ZeroWorkers`]: `num_workers` is `0`.
@@ -80,25 +112,32 @@ impl Executor {
             return Err(ConfigError::ZeroQueueCapacity);
         }
 
-        let bounded_queue = Arc::new(BoundedQueue::new(max_queue_size));
+        // Construct `Self` before spawning workers so that if `thread::spawn`
+        // panics midway, unwinding runs `Executor::drop` to shut down and join
+        // all already-spawned worker threads instead of leaking them.
+        let mut executor = Self {
+            drop_policy: ShutdownPolicy::Drain,
+            worker_handles: Vec::with_capacity(num_workers),
+            bounded_queue: Arc::new(BoundedQueue::new(max_queue_size)),
+        };
 
-        let mut worker_handles = Vec::with_capacity(num_workers);
         for _ in 0..num_workers {
-            let thread_bounded_queue = bounded_queue.clone();
-            worker_handles.push(thread::spawn(move || {
-                // Pull and execute tasks outside the queue lock until shutdown
-                // signals exit by returning `None`.
-                while let Some(task) = thread_bounded_queue.withdraw_task() {
-                    task.run();
-                }
+            let thread_bounded_queue = executor.bounded_queue.clone();
+            executor.worker_handles.push(thread::spawn(move || {
+                Self::worker_loop(thread_bounded_queue)
             }));
         }
 
-        Ok(Self {
-            drop_policy: ShutdownPolicy::Drain,
-            worker_handles,
-            bounded_queue,
-        })
+        Ok(executor)
+    }
+
+    /// Main execution loop run by each worker thread until shutdown.
+    fn worker_loop(bounded_queue: Arc<BoundedQueue>) {
+        // Pull and execute tasks outside the queue lock until shutdown signals
+        // exit by returning `None`.
+        while let Some(task) = bounded_queue.withdraw_task() {
+            task.run();
+        }
     }
 
     /// Configures the [`ShutdownPolicy`] used if this `Executor` is dropped
@@ -145,6 +184,13 @@ impl Executor {
     /// Takes `self` by value to consume ownership and prevent further lifecycle
     /// operations. Any producers blocked on submission wake immediately with
     /// `ShuttingDown`.
+    ///
+    /// # Re-entrant Shutdown
+    /// If called from one of this executor's own worker threads, all other
+    /// workers are joined and the current worker's handle is detached to avoid
+    /// a self-join deadlock; the current worker then drains any remaining
+    /// queued tasks (if it was the only worker) and exits once the current task
+    /// returns.
     pub fn shutdown_drain(mut self) {
         self.shutdown_inner(ShutdownPolicy::Drain);
     }
@@ -157,6 +203,12 @@ impl Executor {
     /// their [`TaskHandle`](crate::TaskHandle)s with
     /// [`TaskError::Cancelled`](crate::TaskError::Cancelled), and blocked
     /// producers wake immediately with `ShuttingDown`.
+    ///
+    /// # Re-entrant Shutdown
+    /// If called from one of this executor's own worker threads, all other
+    /// workers are joined and the current worker's handle is detached to avoid
+    /// a self-join deadlock; the current worker then exits once the current
+    /// task returns.
     pub fn shutdown_now(mut self) {
         self.shutdown_inner(ShutdownPolicy::Now);
     }
@@ -165,7 +217,8 @@ impl Executor {
     /// `Drop`.
     fn shutdown_inner(&mut self, policy: ShutdownPolicy) {
         // Idempotency guard: if an explicit shutdown already drained and joined
-        // all workers, `Drop` observes an empty list and becomes a no-op.
+        // all workers (or construction panicked before spawning any worker),
+        // `Drop` observes an empty list and becomes a no-op.
         if self.worker_handles.is_empty() {
             return;
         }
@@ -183,10 +236,18 @@ impl Executor {
             }
         }
 
-        // Drain and join every worker handle unconditionally so teardown always
-        // completes even if a worker exited unexpectedly.
+        // Drain and join every other worker handle unconditionally so teardown
+        // always completes even if a worker exited unexpectedly. Skip joining
+        // the current thread if an `Executor` is shut down or dropped inside
+        // one of its own worker tasks: self-joining deadlocks permanently on
+        // Windows and returns `EDEADLK` on Unix. Dropping the skipped
+        // `JoinHandle` detaches this worker so the OS reclaims it once the
+        // current task returns and `worker_loop` observes shutdown.
+        let current_id = thread::current().id();
         while let Some(handle) = self.worker_handles.pop() {
-            let _ = handle.join();
+            if handle.thread().id() != current_id {
+                let _ = handle.join();
+            }
         }
     }
 }

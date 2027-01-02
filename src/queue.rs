@@ -404,8 +404,10 @@ impl BoundedQueue {
         }
         // Broadcast to both condition variables so blocked producers wake with
         // `ShuttingDown` and idle workers wake to observe the empty drained state.
-        self.not_empty.notify_all();
-        self.not_full.notify_all();
+        if result.is_ok() {
+            self.not_empty.notify_all();
+            self.not_full.notify_all();
+        }
         result
     }
 }

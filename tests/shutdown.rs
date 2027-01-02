@@ -5,7 +5,7 @@
 use std::panic;
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc,
 };
 use std::thread;
@@ -576,4 +576,268 @@ fn drop_during_panic_unwind_joins_workers_safely() {
     assert!(result.is_err());
     unblocker.unwrap().join().unwrap();
     assert_eq!(completed.load(Ordering::Acquire), 1);
+}
+
+// Verifies that calling `Executor::shutdown_now` from inside a task running on
+// the executor's own worker thread does not self-join deadlock: it joins all
+// other workers, cancels unstarted queued tasks, detaches the current worker,
+// and lets the current task return cleanly.
+#[test]
+fn shutdown_now_inside_own_worker_joins_other_workers_without_deadlock() {
+    let num_workers = 2;
+    let queued_count = 3;
+    let capacity = queued_count + num_workers;
+    let executor = Executor::new(num_workers, capacity).unwrap();
+    let producer = executor.producer();
+    let inflight_finished = Arc::new(AtomicBool::new(false));
+    let (inflight_started_tx, inflight_started_rx) = mpsc::channel::<()>();
+    let (inflight_release_tx, inflight_release_rx) = mpsc::channel::<()>();
+    let (shutdown_started_tx, shutdown_started_rx) = mpsc::channel::<()>();
+    let (shutdown_go_tx, shutdown_go_rx) = mpsc::channel::<()>();
+
+    // Pin worker 1 on an in-flight task that records completion before exiting.
+    let inflight_flag = Arc::clone(&inflight_finished);
+    let inflight = producer
+        .try_submit(move || {
+            inflight_started_tx.send(()).unwrap();
+            inflight_release_rx.recv().unwrap();
+            inflight_flag.store(true, Ordering::Release);
+            99_usize
+        })
+        .unwrap();
+    inflight_started_rx.recv().unwrap();
+
+    // Move `executor` into a task running on worker 2.
+    let check_flag = Arc::clone(&inflight_finished);
+    let shutdown_task = producer
+        .try_submit(move || {
+            shutdown_started_tx.send(()).unwrap();
+            shutdown_go_rx.recv().unwrap();
+            executor.shutdown_now();
+            // Other workers must have been joined before `shutdown_now` returned.
+            assert!(check_flag.load(Ordering::Acquire));
+            "stopped"
+        })
+        .unwrap();
+    shutdown_started_rx.recv().unwrap();
+
+    // Queue unstarted tasks behind the two pinned workers.
+    let mut queued_handles = Vec::with_capacity(queued_count);
+    for i in 0..queued_count {
+        queued_handles.push(producer.try_submit(move || i).unwrap());
+    }
+
+    // Trigger re-entrant `shutdown_now` on worker 2. Queued tasks cancel
+    // immediately while worker 2 waits to join worker 1.
+    shutdown_go_tx.send(()).unwrap();
+    for handle in queued_handles {
+        assert_eq!(handle.join(), Err(TaskError::Cancelled));
+    }
+
+    // Release worker 1 so worker 2's join completes and both tasks finish.
+    inflight_release_tx.send(()).unwrap();
+    assert_eq!(shutdown_task.join(), Ok("stopped"));
+    assert_eq!(inflight.join(), Ok(99));
+    assert_eq!(
+        producer.try_submit(|| ()).unwrap_err(),
+        TrySubmitError::ShuttingDown
+    );
+}
+
+// Verifies that calling `Executor::shutdown_drain` from inside a worker task on
+// a multi-worker pool joins the other workers (which drain all queued tasks)
+// and detaches the current worker without deadlocking.
+#[test]
+fn shutdown_drain_inside_own_worker_multi_worker_drains_without_deadlock() {
+    let num_workers = 2;
+    let queued_count = 4;
+    let capacity = queued_count;
+    let executor = Executor::new(num_workers, capacity).unwrap();
+    let producer = executor.producer();
+    let completed = Arc::new(AtomicUsize::new(0));
+    let (blocker_started_tx, blocker_started_rx) = mpsc::channel::<()>();
+    let (blocker_release_tx, blocker_release_rx) = mpsc::channel::<()>();
+    let (shutdown_started_tx, shutdown_started_rx) = mpsc::channel::<()>();
+    let (shutdown_go_tx, shutdown_go_rx) = mpsc::channel::<()>();
+
+    // Pin worker 1 so queued tasks remain buffered until `shutdown_drain` starts.
+    let blocker = producer
+        .try_submit(move || {
+            blocker_started_tx.send(()).unwrap();
+            blocker_release_rx.recv().unwrap();
+        })
+        .unwrap();
+    blocker_started_rx.recv().unwrap();
+
+    // Move `executor` into a task pinned on worker 2.
+    let completed_in_shutdown = Arc::clone(&completed);
+    let shutdown_task = producer
+        .try_submit(move || {
+            shutdown_started_tx.send(()).unwrap();
+            shutdown_go_rx.recv().unwrap();
+            executor.shutdown_drain();
+            // Worker 1 drained every queued task before exiting and being joined.
+            assert_eq!(completed_in_shutdown.load(Ordering::Acquire), queued_count);
+            "drained"
+        })
+        .unwrap();
+    shutdown_started_rx.recv().unwrap();
+
+    // Fill the queue while both workers are pinned.
+    let mut queued_handles = Vec::with_capacity(queued_count);
+    for i in 0..queued_count {
+        let counter = Arc::clone(&completed);
+        queued_handles.push(
+            producer
+                .try_submit(move || {
+                    counter.fetch_add(1, Ordering::AcqRel);
+                    i
+                })
+                .unwrap(),
+        );
+    }
+
+    // Trigger re-entrant `shutdown_drain` on worker 2 and wait until `Draining`
+    // is active, then release worker 1 to drain all queued tasks and exit.
+    shutdown_go_tx.send(()).unwrap();
+    assert_eq!(
+        producer.submit(|| ()).unwrap_err(),
+        SubmitError::ShuttingDown
+    );
+    blocker_release_tx.send(()).unwrap();
+
+    assert_eq!(blocker.join(), Ok(()));
+    assert_eq!(shutdown_task.join(), Ok("drained"));
+    for (expected, handle) in queued_handles.into_iter().enumerate() {
+        assert_eq!(handle.join(), Ok(expected));
+    }
+    assert_eq!(completed.load(Ordering::Acquire), queued_count);
+}
+
+// Verifies that calling `Executor::shutdown_drain` from inside the sole worker
+// of a single-worker pool does not deadlock: `shutdown_drain` returns, the
+// current task finishes, and the worker loop then drains all remaining queued
+// tasks in FIFO order before exiting.
+#[test]
+fn shutdown_drain_inside_sole_worker_drains_remaining_tasks_after_return() {
+    let num_workers = 1;
+    let queued_count = 4;
+    let capacity = queued_count;
+    let executor = Executor::new(num_workers, capacity).unwrap();
+    let producer = executor.producer();
+    let (started_tx, started_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+
+    let shutdown_task = producer
+        .try_submit(move || {
+            started_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+            executor.shutdown_drain();
+            "done"
+        })
+        .unwrap();
+    started_rx.recv().unwrap();
+
+    let mut queued_handles = Vec::with_capacity(queued_count);
+    for i in 0..queued_count {
+        queued_handles.push(producer.try_submit(move || i).unwrap());
+    }
+
+    go_tx.send(()).unwrap();
+    assert_eq!(shutdown_task.join(), Ok("done"));
+    for (expected, handle) in queued_handles.into_iter().enumerate() {
+        assert_eq!(handle.join(), Ok(expected));
+    }
+    assert_eq!(
+        producer.try_submit(|| ()).unwrap_err(),
+        TrySubmitError::ShuttingDown
+    );
+}
+
+// Verifies that implicitly dropping an `Executor` inside its own worker task
+// (normal drop with default `Drain`, normal drop with `Now`, and drop during a
+// task panic unwind) does not self-join deadlock and leaves subsequent drained
+// tasks in a non-panicking thread state.
+#[test]
+fn drop_inside_own_worker_avoids_deadlock_across_policies_and_unwind() {
+    // 1. Implicit drop with default `ShutdownPolicy::Drain` inside the sole worker.
+    {
+        let executor = Executor::new(1, 2).unwrap();
+        let producer = executor.producer();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+
+        let drop_task = producer
+            .try_submit(move || {
+                started_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                let _owned = executor;
+                "dropped_drain"
+            })
+            .unwrap();
+        started_rx.recv().unwrap();
+
+        let queued = producer.try_submit(|| 101_usize).unwrap();
+        go_tx.send(()).unwrap();
+
+        assert_eq!(drop_task.join(), Ok("dropped_drain"));
+        assert_eq!(queued.join(), Ok(101));
+    }
+
+    // 2. Implicit drop with `ShutdownPolicy::Now` inside the sole worker.
+    {
+        let executor = Executor::new(1, 2)
+            .unwrap()
+            .with_drop_policy(ShutdownPolicy::Now);
+        let producer = executor.producer();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+
+        let drop_task = producer
+            .try_submit(move || {
+                started_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                drop(executor);
+                "dropped_now"
+            })
+            .unwrap();
+        started_rx.recv().unwrap();
+
+        let queued = producer.try_submit(|| 123_usize).unwrap();
+        go_tx.send(()).unwrap();
+
+        assert_eq!(drop_task.join(), Ok("dropped_now"));
+        assert_eq!(queued.join(), Err(TaskError::Cancelled));
+    }
+
+    // 3. Implicit drop during panic unwind with default `ShutdownPolicy::Drain`
+    //    inside the sole worker: the worker catches the panic without aborting
+    //    or deadlocking, then drains the queued task with `!thread::panicking()`.
+    {
+        let executor = Executor::new(1, 2).unwrap();
+        let producer = executor.producer();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+
+        let panicking_task = producer
+            .try_submit(move || {
+                started_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                let _owned = executor;
+                panic!("unwind while owning executor");
+            })
+            .unwrap();
+        started_rx.recv().unwrap();
+
+        let queued = producer
+            .try_submit(|| {
+                assert!(!thread::panicking());
+                456_usize
+            })
+            .unwrap();
+        go_tx.send(()).unwrap();
+
+        assert_eq!(panicking_task.join(), Err(TaskError::Panicked));
+        assert_eq!(queued.join(), Ok(456));
+    }
 }

@@ -21,6 +21,27 @@
 //! through each task's handle. Finish by calling [`Executor::shutdown_drain`]
 //! or [`Executor::shutdown_now`] (or let `Drop` apply the configured
 //! [`ShutdownPolicy`]).
+//!
+//! # Examples
+//! ```
+//! use concurrent_task_executor::Executor;
+//!
+//! let executor = Executor::new(2, 8)?;
+//! let producer = executor.producer();
+//!
+//! let handles: Vec<_> = (0..4)
+//!     .map(|i| producer.submit(move || i * i))
+//!     .collect::<Result<_, _>>()?;
+//!
+//! let results: Vec<_> = handles
+//!     .into_iter()
+//!     .map(|h| h.join())
+//!     .collect::<Result<_, _>>()?;
+//!
+//! assert_eq!(results, vec![0, 1, 4, 9]);
+//! executor.shutdown_drain();
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 mod error;
 mod executor;
